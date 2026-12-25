@@ -57,6 +57,15 @@ from rlix.utils.ray import get_actor_or_raise
 logger = logging.getLogger(__name__)
 
 
+def _rollout_step_target(miles_args) -> int:
+    """Per-rollout step-target estimate for the scheduler's gap-ratio planner.
+
+    Unit is group count (one prompt's sample set), i.e. ``rollout_batch_size``,
+    matching the per-rollout demand signal in ``signal_rollout_demand``.
+    """
+    return max(int(getattr(miles_args, "rollout_batch_size", 1)), 1)
+
+
 class MilesPipeline:
     """Per-pipeline actor created by :class:`MilesCoordinator`."""
 
@@ -103,10 +112,14 @@ class MilesPipeline:
             return
         try:
             from miles.utils.rlix_validation import assert_rlix_topology
-        except Exception as exc:  # noqa: BLE001
+        except ModuleNotFoundError as exc:
+            # miles not installed (test/dev fixture). A partial or broken
+            # install raises ImportError/SyntaxError and must NOT be swallowed
+            # here — in production miles is always importable, so those signal
+            # a real bug and should fail fast.
             logger.warning(
-                "MilesPipeline: miles.utils.rlix_validation unavailable; "
-                "skipping startup validation: %r",
+                "MilesPipeline: miles not installed; skipping F10 startup "
+                "validation (test-fixture path): %r",
                 exc,
             )
             return
@@ -240,6 +253,17 @@ class MilesPipeline:
         logger.info("[MilesPipeline] phaseA step7: release actor_train done released=%s", released)
         if released:
             self._actor_train_allocated = False
+        else:
+            # Fail fast: phase B requests actor_infer on a pool that may be
+            # sized for one role at a time; proceeding with actor_train still
+            # allocated would block that request forever (request_gpus has no
+            # timeout by design). initialize_pipeline's except path runs
+            # shutdown_hard, which retries the release.
+            raise RuntimeError(
+                f"phaseA step7: failed to release actor_train allocation "
+                f"(cluster_id={self._actor_train_cluster_id}); aborting init "
+                f"instead of letting phase B block on GPUs this pipeline still holds"
+            )
 
     def _init_phase_b_infer(self) -> None:
         """Step 7 — actor_infer side.
@@ -477,15 +501,20 @@ class MilesPipeline:
         )
         if released_infer:
             self._actor_infer_allocated = False
+        else:
+            # Fail fast with a clear message: re-requesting the same
+            # cluster_id at GENERATION while the INITIALIZATION allocation is
+            # still live would be rejected by the scheduler with a confusing
+            # priority-mismatch error.
+            raise RuntimeError(
+                f"phaseB step8: failed to release actor_infer INITIALIZATION "
+                f"allocation (cluster_id={self._actor_infer_cluster_id}); "
+                f"cannot re-request at GENERATION priority"
+            )
         # The scheduler's gap-ratio planner skips GENERATION clusters with
         # both progress=0 AND step_target_estimate=None, hanging the request.
-        # Estimate per-rollout trajectory demand from miles_args:
-        #   rollout_batch_size × n_samples_per_prompt
-        gen_step_target_estimate = max(
-            int(getattr(miles_args, "rollout_batch_size", 1))
-            * int(getattr(miles_args, "n_samples_per_prompt", 1)),
-            1,
-        )
+        # Use the same group-count unit as the per-rollout demand signal.
+        gen_step_target_estimate = _rollout_step_target(miles_args)
         regranted = self._request_cluster_gpus(
             cluster_id=self._actor_infer_cluster_id,
             priority=Priority.GENERATION,
@@ -747,11 +776,11 @@ class MilesPipeline:
         # the actor is ray.kill'd immediately after).
         scheduler = self._get_scheduler_handle(silent_on_missing=True)
         if scheduler is not None:
-            for cluster_id, was_allocated in (
-                (self._actor_train_cluster_id, self._actor_train_allocated),
-                (self._actor_infer_cluster_id, self._actor_infer_allocated),
+            for cluster_id, flag_attr in (
+                (self._actor_train_cluster_id, "_actor_train_allocated"),
+                (self._actor_infer_cluster_id, "_actor_infer_allocated"),
             ):
-                if not was_allocated:
+                if not getattr(self, flag_attr):
                     continue
                 try:
                     ray.get(
@@ -761,13 +790,17 @@ class MilesPipeline:
                         timeout=10.0,
                     )
                 except Exception as exc:  # noqa: BLE001
+                    # R11-F1: keep the ledger flag set on failure so a later
+                    # shutdown_hard / dispose call retries the release instead
+                    # of silently leaking the server-side allocation.
                     logger.warning(
-                        "shutdown_hard: notify_release_gpus(%s) failed: %r",
+                        "shutdown_hard: notify_release_gpus(%s) failed; "
+                        "keeping ledger flag for retry: %r",
                         cluster_id,
                         exc,
                     )
-            self._actor_train_allocated = False
-            self._actor_infer_allocated = False
+                    continue
+                setattr(self, flag_attr, False)
 
     def dispose(self) -> None:
         self.shutdown_hard()

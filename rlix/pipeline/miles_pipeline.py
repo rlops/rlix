@@ -561,10 +561,9 @@ class MilesPipeline:
                     rollout_manager.get_engine_states.remote(overlap_engine_indices)
                 )
             except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "_wait_for_overlap_engines_offloaded: get_engine_states failed: %r", exc
-                )
-                return
+                raise RuntimeError(
+                    "_wait_for_overlap_engines_offloaded: get_engine_states failed"
+                ) from exc
             uniq = {states.get(i, "?") for i in overlap_engine_indices}
             if uniq.issubset({"offloaded", "shell"}):
                 logger.info(
@@ -574,10 +573,9 @@ class MilesPipeline:
                 break
             time.sleep(0.1)
         else:
-            logger.warning(
-                "_wait_for_overlap_engines_offloaded: state timeout after %.1fs; "
-                "engines %s still in state=%r",
-                timeout_s, overlap_engine_indices, uniq,
+            raise RuntimeError(
+                "_wait_for_overlap_engines_offloaded: state timeout after "
+                f"{timeout_s:.1f}s; engines {overlap_engine_indices} still in state={uniq!r}"
             )
 
         # Phase 2: whole-GPU residual availability hard gate. This is

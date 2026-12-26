@@ -113,7 +113,7 @@ class MilesCoordinator(Coordinator):
     """RLix coordinator for the MILES backend.
 
     Constructed by :func:`create_pipeline_actor` upstream (driver). The
-    MILES variant injects the cache_owner actor handle + RolloutManager
+    MILES variant injects the cache_owner actor handle + EnginePool
     handle (F107 / X2) so :class:`MilesModelUpdateService` can be
     constructed lazily without ``ray.get_actor`` lookups.
     """
@@ -391,7 +391,7 @@ class MilesCoordinator(Coordinator):
         self,
         *,
         cache_owner_actor,
-        rollout_manager,
+        engine_pool,
     ) -> None:
         """X2 ctor handle injection — capture handles for lazy
         :class:`MilesModelUpdateService` construction. Pipeline calls
@@ -399,13 +399,13 @@ class MilesCoordinator(Coordinator):
         be lazily built whenever the coordinator first needs to push
         a sync.
         """
-        if cache_owner_actor is None or rollout_manager is None:
+        if cache_owner_actor is None or engine_pool is None:
             raise ValueError(
                 "register_model_update_resources requires both handles"
             )
         self._model_update_resources = {
             "cache_owner_actor": cache_owner_actor,
-            "rollout_manager": rollout_manager,
+            "engine_pool": engine_pool,
         }
 
     def publish_cache_ready_step(self, step: int) -> int:
@@ -444,7 +444,7 @@ class MilesCoordinator(Coordinator):
         ).remote(
             pipeline_id=self._pipeline_id,
             cache_owner_actor=self._model_update_resources["cache_owner_actor"],
-            rollout_manager=self._model_update_resources["rollout_manager"],
+            engine_pool=self._model_update_resources["engine_pool"],
         )
         return self._model_update_service
 
@@ -519,8 +519,8 @@ class MilesCoordinator(Coordinator):
         # Snapshot under lock — only to read shared state; the Ray RPC
         # runs without the lock held (R10-F1).
         with self._resize_locked("_shrink_workers(snapshot)", deadline=deadline):
-            rollout_manager = self._model_update_resources.get("rollout_manager")
-            if rollout_manager is None:
+            engine_pool = self._model_update_resources.get("engine_pool")
+            if engine_pool is None:
                 raise RuntimeError("resource registration missing for shrink")
         # RPC outside the lock.
         # Whole-GPU residual threshold (GiB). Miles shrink_engines logs
@@ -535,7 +535,7 @@ class MilesCoordinator(Coordinator):
         )
         with self._locked("_engine_memory_lock", "_shrink_workers(shrink_engines)", deadline=deadline):
             shrunk = ray.get(
-                rollout_manager.shrink_engines.remote(
+                engine_pool.shrink_engines.remote(
                     sorted(engine_indices),
                     post_sleep_vram_threshold_gb=residual_threshold_gb,
                 ),
@@ -557,8 +557,8 @@ class MilesCoordinator(Coordinator):
         deadline = _resize_op_deadline()
         # Phase 1 — Snapshot under lock (R10-F1).
         with self._resize_locked("_expand_workers(snapshot)", deadline=deadline):
-            rollout_manager = self._model_update_resources.get("rollout_manager")
-            if rollout_manager is None:
+            engine_pool = self._model_update_resources.get("engine_pool")
+            if engine_pool is None:
                 raise RuntimeError("resource registration missing for expand")
             # F22 ordering: pipeline must have called publish_cache_ready_step
             # (init Step 6.6) before the FIRST runtime expand.
@@ -571,12 +571,11 @@ class MilesCoordinator(Coordinator):
             service = self._ensure_model_update_service()
 
         # Phase 2 — RPC chain WITHOUT the lock held. Read entry-state
-        # snapshot so we dispatch INIT vs Runtime; the rollout manager
-        # is itself a Ray actor with internal serialization, so racing
-        # this read against another resize_infer is safe at the
-        # manager layer.
+        # snapshot so we dispatch INIT vs Runtime; the engine pool is
+        # itself a Ray actor with internal serialization, so racing this
+        # read against another resize_infer is safe at the pool layer.
         states = ray.get(
-            rollout_manager.get_engine_states.remote(sorted(engine_indices)),
+            engine_pool.get_engine_states.remote(sorted(engine_indices)),
             timeout=_remaining_op_budget_s(deadline, "_expand_workers(get_engine_states)"),
         )
         unique_states = {states[idx] for idx in engine_indices}
@@ -632,7 +631,7 @@ class MilesCoordinator(Coordinator):
         # F40 Runtime branch: wake → service.sync_selected_workers →
         # activate_routing.
         ray.get(
-            rollout_manager.expand_engines.remote(sorted(engine_indices)),
+            engine_pool.expand_engines.remote(sorted(engine_indices)),
             timeout=_remaining_op_budget_s(deadline, "_expand_workers(expand_engines)"),
         )
         ray.get(
@@ -644,7 +643,7 @@ class MilesCoordinator(Coordinator):
             timeout=_remaining_op_budget_s(deadline, "_expand_workers(sync_selected_workers)"),
         )
         ray.get(
-            rollout_manager.activate_routing.remote(sorted(engine_indices)),
+            engine_pool.activate_routing.remote(sorted(engine_indices)),
             timeout=_remaining_op_budget_s(deadline, "_expand_workers(activate_routing)"),
         )
 

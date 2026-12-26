@@ -100,3 +100,27 @@ def test_no_runtime_orchestrator_dependency_in_scheduler():
             f"SchedulerImpl.{name} calls orchestrator.shutdown — only "
             "_fail_fast_shutdown is allowed to do that."
         )
+
+
+def test_fatal_scheduler_error_logs_the_reason_before_shutting_down(monkeypatch, caplog):
+    import asyncio
+    import types
+
+    from rlix.scheduler import scheduler as scheduler_module
+
+    logged_before_shutdown = []
+
+    async def _done():
+        return None
+
+    def _shutdown(**kwargs):
+        logged_before_shutdown.append(caplog.text)
+        return _done()
+
+    orchestrator = types.SimpleNamespace(shutdown=types.SimpleNamespace(remote=_shutdown))
+    monkeypatch.setattr(scheduler_module.ray, "get_actor", lambda *args, **kwargs: orchestrator)
+
+    # The method does not use the instance.
+    asyncio.run(scheduler_module.SchedulerImpl._fail_fast_shutdown(None, reason="shrink failed: ReadTimeout"))
+    assert len(logged_before_shutdown) == 1
+    assert "shrink failed: ReadTimeout" in logged_before_shutdown[0]

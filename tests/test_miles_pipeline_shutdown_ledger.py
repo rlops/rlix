@@ -1,12 +1,14 @@
-"""PR ledger-contract tests (R11-F1 family).
+"""MilesPipeline tests: ledger contract (R11-F1 family) and EnginePool wiring.
 
-Covers the miles_pipeline ledger-flag contract:
+Covers:
   1. ``shutdown_hard`` keeps a cluster's ledger flag when its release RPC
      fails, so a later ``shutdown_hard`` / ``dispose`` call retries instead of
      silently leaking the server-side allocation (behavioral, ray stubbed).
   2. Init-phase release failures fail fast instead of letting the next
      blocking ``request_gpus`` deadlock (AST asserts, mirroring
      ``test_miles_pipeline_after_training_cleanup.py``).
+  3. Engine calls go to the EnginePool, not to the RolloutManager, which
+     cannot answer while a rollout is running.
 """
 
 from __future__ import annotations
@@ -197,6 +199,138 @@ def test_signal_rollout_demand_raises_scheduler_errors(monkeypatch: pytest.Monke
     pipeline, _, _ = _make_pipeline_requesting_gpus(monkeypatch, unanswered_waits=0, get=_fail)
     with pytest.raises(RuntimeError, match="scheduler_loop_failed"):
         pipeline.signal_rollout_demand(rollout_id=1, step_target=1)
+
+
+# ---------------------------------------------------------------------------
+# Behavioral: engine calls go to the EnginePool
+# ---------------------------------------------------------------------------
+
+
+class _Actor:
+    """Actor handle around a local object: ``handle.method.remote(...)`` calls it."""
+
+    def __init__(self, target) -> None:
+        self._target = target
+
+    def __getattr__(self, name):
+        return types.SimpleNamespace(remote=getattr(self._target, name))
+
+
+class _FakeEnginePool:
+    """Has only the EnginePool methods used here, so a wrong name fails."""
+
+    def __init__(self, *, states: tuple[str, ...] = ("offloaded",), shutdown_error: Exception | None = None) -> None:
+        self.calls: list[tuple] = []
+        self._states = list(states)
+        self._shutdown_error = shutdown_error
+
+    def get_engine_count(self):
+        return 3
+
+    def finish_init_offload(self, engine_indices):
+        self.calls.append(("finish_init_offload", engine_indices))
+
+    def get_engine_states(self, engine_indices):
+        self.calls.append(("get_engine_states", engine_indices))
+        state = self._states.pop(0) if len(self._states) > 1 else self._states[0]
+        return {idx: state for idx in engine_indices}
+
+    def shrink_engines(self, engine_indices, *, post_sleep_vram_threshold_gb):
+        self.calls.append(("shrink_engines", engine_indices))
+        return engine_indices
+
+    def shutdown_hard(self):
+        self.calls.append(("shutdown_hard",))
+        if self._shutdown_error is not None:
+            raise self._shutdown_error
+
+
+def _make_overlap_pipeline(miles_pipeline):
+    """Pipeline with three engines on GPUs 1, 2 and 3."""
+    pipeline = miles_pipeline.MilesPipeline(
+        pipeline_id="miles_test", pipeline_config=types.SimpleNamespace(miles_args=None)
+    )
+    # Set after construction to skip the topology validation.
+    pipeline._pipeline_config = types.SimpleNamespace(
+        miles_args=types.SimpleNamespace(rollout_num_gpus=3, rollout_num_gpus_per_engine=1, rollout_batch_size=1),
+        cluster_device_mappings={"actor_infer": [1, 2, 3]},
+    )
+    return pipeline
+
+
+def test_init_gives_the_coordinator_the_engine_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+    miles_pipeline = _load_miles_pipeline_module(monkeypatch)
+    coordinator_module = importlib.import_module("rlix.pipeline.miles_coordinator")
+    monkeypatch.setenv("MILES_INIT_DEFER_ADD_WORKER", "1")
+    pool = _FakeEnginePool()
+    # No resize methods: a resize sent to the RolloutManager fails the test.
+    manager = types.SimpleNamespace(
+        get_engine_pool=lambda: _Actor(pool),
+        set_rlix_hooks=lambda hooks: None,
+        get_router_enabled_workers=lambda: [],
+    )
+    rollout_module = types.ModuleType("miles.ray.rollout")
+    rollout_module.RolloutManager = types.SimpleNamespace(
+        options=lambda **kwargs: types.SimpleNamespace(remote=lambda *args: _Actor(manager))
+    )
+    for name in ("miles", "miles.ray"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "miles.ray.rollout", rollout_module)
+
+    async def _set_rollout_manager(handle):
+        return None
+
+    coordinator = coordinator_module.MilesCoordinator(
+        pipeline_id="miles_test", pipeline_config=types.SimpleNamespace()
+    )
+    placements = [types.SimpleNamespace(placement_group=None, bundle_index=0, gpu_ids=[gpu]) for gpu in (1, 2, 3)]
+    pipeline = _make_overlap_pipeline(miles_pipeline)
+    pipeline._coordinator_handle = _Actor(coordinator)
+    pipeline._cache_owner_actor = object()
+    pipeline._train_group = types.SimpleNamespace(set_rollout_manager=_set_rollout_manager)
+    pipeline._placement_provider = types.SimpleNamespace(
+        get_all_rollout_engine_placements=lambda: placements, assert_structural=lambda workers: None
+    )
+    monkeypatch.setattr(pipeline, "_request_cluster_gpus", lambda **kwargs: [1, 2, 3])
+    monkeypatch.setattr(pipeline, "_notify_release_cluster_gpus", lambda **kwargs: True)
+
+    pipeline._init_phase_b_infer()
+    assert pipeline._declared_engine_count == 3
+    assert pool.calls == [("finish_init_offload", [0, 1, 2])]
+
+    coordinator.resize_infer(dp_ranks_to_remove=[1], dp_ranks_to_add=[])
+    assert pool.calls[-1] == ("shrink_engines", [1])
+
+
+def test_training_waits_until_the_engine_pool_reports_offloaded(monkeypatch: pytest.MonkeyPatch) -> None:
+    miles_pipeline = _load_miles_pipeline_module(monkeypatch)
+    pipeline = _make_overlap_pipeline(miles_pipeline)
+    monkeypatch.setattr(pipeline, "_probe_max_used_gpu_mem_gb", lambda gpu_ids: None)
+    monkeypatch.setattr(miles_pipeline.time, "sleep", lambda seconds: None)
+    pool = _FakeEnginePool(states=("active", "disabling", "offloaded"))
+    pipeline._engine_pool = _Actor(pool)
+
+    pipeline._wait_for_overlap_engines_offloaded([3])
+
+    # GPU 3 is engine 2; asked until it was offloaded.
+    assert pool.calls == [("get_engine_states", [2])] * 3
+
+
+@pytest.mark.parametrize("shutdown_error", [None, RuntimeError("injected")])
+def test_shutdown_kills_the_engines_before_the_rollout_manager(
+    monkeypatch: pytest.MonkeyPatch, shutdown_error: Exception | None
+) -> None:
+    """Killing the manager also kills the pool, which would orphan the SGLang servers."""
+    miles_pipeline = _load_miles_pipeline_module(monkeypatch)
+    pipeline = _make_overlap_pipeline(miles_pipeline)
+    pool, manager = _FakeEnginePool(shutdown_error=shutdown_error), object()
+    pipeline._engine_pool, pipeline._rollout_manager = _Actor(pool), manager
+    monkeypatch.setattr(miles_pipeline.ray, "kill", lambda handle, no_restart: pool.calls.append(("kill", handle)))
+
+    pipeline.shutdown_hard()
+
+    assert pool.calls == [("shutdown_hard",), ("kill", manager)]
+    assert pipeline._engine_pool is None and pipeline._rollout_manager is None
 
 
 # ---------------------------------------------------------------------------

@@ -4,7 +4,7 @@ Mirrors :class:`rlix.pipeline.model_update_service.ModelUpdateService` but
 drives the MILES F4 / F5+6 atomic-unit contract: a single
 ``cache_owner_actor.run_sync_session(plan)`` Ray RPC carries every
 per-bucket transport (cpu_serialize tmpfs + dynamic NCCL broadcast),
-followed by a finalize fan-out and a single ``manager.set_weight_version``
+followed by a finalize fan-out and a single ``engine_pool.set_weight_version``
 publish, all under one ``asyncio.wait_for`` timeout.
 
 Iter 18 lands the constructor + :class:`SyncSessionPlan` frozen dataclass +
@@ -104,8 +104,8 @@ class MilesModelUpdateService:
     - ``cache_owner_actor``: handle to the MILES ``MegatronTrainRayActor``
       that has been classified as the F18 cache_owner. Service drives
       the single composite ``run_sync_session`` RPC against this handle.
-    - ``rollout_manager``: handle to the MILES ``RolloutManager`` Ray
-      actor. Service calls only its read-only entry
+    - ``engine_pool``: handle to the MILES ``EnginePool`` Ray actor.
+      Service calls only its read-only entry
       :meth:`get_engine_handles` at sync entry, and the single write
       entry :meth:`set_weight_version` at sync exit.
 
@@ -119,17 +119,17 @@ class MilesModelUpdateService:
         *,
         pipeline_id: str,
         cache_owner_actor,
-        rollout_manager,
+        engine_pool,
     ):
         if not isinstance(pipeline_id, str) or not pipeline_id:
             raise ValueError("pipeline_id must be a non-empty str")
         if cache_owner_actor is None:
             raise ValueError("cache_owner_actor handle is required (F107 / X2 injection)")
-        if rollout_manager is None:
-            raise ValueError("rollout_manager handle is required")
+        if engine_pool is None:
+            raise ValueError("engine_pool handle is required")
         self._pipeline_id = pipeline_id
         self._cache_owner_actor = cache_owner_actor
-        self._rollout_manager = rollout_manager
+        self._engine_pool = engine_pool
         # ROLL_SELECTIVE_MODEL_UPDATE_TIMEOUT_S env override (default
         # 150s mirrors the existing rlix.pipeline.model_update_service
         # default). Iter 20 enforces this as a single
@@ -157,7 +157,7 @@ class MilesModelUpdateService:
               NCCL broadcast, classified via the ``broadcast_local_ranks``
               kwarg below).
           (b) ``finalize_weight_update`` fan-out across receivers.
-          (c) ``manager.set_weight_version(version, engine_indices=target)``
+          (c) ``engine_pool.set_weight_version(version, engine_indices=target)``
               single publish per sync (F21).
 
         ``version == -1`` is the F40 base path: the cache_owner has already
@@ -209,7 +209,7 @@ class MilesModelUpdateService:
         # out ray.cancel on them. Scope of what cancel can actually do
         # (Ray actor-task semantics): QUEUED tasks are cancelled and never
         # start; a task already EXECUTING on the sync cache_owner /
-        # rollout_manager actors cannot be interrupted (Ray only sets a
+        # engine_pool actors cannot be interrupted (Ray only sets a
         # cooperative is_canceled() flag that miles does not poll), so a
         # running run_sync_session keeps holding cache_owner._cache_lock
         # until it finishes and the next sync queues behind it. Preventing
@@ -290,13 +290,13 @@ class MilesModelUpdateService:
         # Each .remote() is captured into inflight_refs BEFORE we await
         # so the outer cancellation handler can fire ray.cancel(force=True)
         # on every dispatched ref (R06-F1).
-        # (1) Read-only entry: fetch per-engine handles from manager.
-        handles_ref = self._rollout_manager.get_engine_handles.remote(sorted(target))
+        # (1) Read-only entry: fetch per-engine handles from the engine pool.
+        handles_ref = self._engine_pool.get_engine_handles.remote(sorted(target))
         inflight_refs.append(handles_ref)
         handles: dict[int, Any] = await _ray_get(handles_ref)
         if set(handles.keys()) != set(target):
             raise RuntimeError(
-                f"manager returned handles {sorted(handles.keys())}; "
+                f"engine pool returned handles {sorted(handles.keys())}; "
                 f"requested {sorted(target)} (lossy snapshot)"
             )
 
@@ -415,7 +415,7 @@ class MilesModelUpdateService:
 
         # (5) Single version publish (F21). Pipeline / coordinator MUST
         #     NOT call this directly — only the service does.
-        publish_ref = self._rollout_manager.set_weight_version.remote(
+        publish_ref = self._engine_pool.set_weight_version.remote(
             int(version), engine_indices=sorted(target)
         )
         inflight_refs.append(publish_ref)

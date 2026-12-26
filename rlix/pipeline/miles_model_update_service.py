@@ -501,14 +501,11 @@ class MilesModelUpdateService:
             await _ray_get(finalize_refs)
         finally:
             # (4.post) resume the engines so subsequent generate calls work.
-            try:
-                cont_refs = [h.continue_generation.remote() for h in handles.values()]
-                inflight_refs.extend(cont_refs)
-                await _ray_get(cont_refs)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "[MilesModelUpdateService] continue_generation post-finalize failed: %r", exc
-                )
+            # A failure has to stop the sync: a paused engine still accepts
+            # requests but never answers them.
+            cont_refs = [h.continue_generation.remote() for h in handles.values()]
+            inflight_refs.extend(cont_refs)
+            await _ray_get(cont_refs)
 
         # (5) Single version publish (F21). Pipeline / coordinator MUST
         #     NOT call this directly — only the service does.

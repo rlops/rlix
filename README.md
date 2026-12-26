@@ -5,10 +5,11 @@
 <h3>Run more RL experiments. Wait less for GPUs.</h3>
 
 <p>
-  <a href="https://github.com/rlops/rlix/blob/main/LICENSE">
-    <img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg" alt="License">
-  </a>
 
+  <a href="https://deepwiki.com/rlops/rlix" target="_blank">
+    <img src="https://deepwiki.com/badge.svg" alt="Ask DeepWiki">
+  </a>
+  
   <a href="https://github.com/rlops/rlix/stargazers">
     <img src="https://img.shields.io/github/stars/rlops/rlix?style=social" alt="Repo stars">
   </a>
@@ -17,14 +18,15 @@
     <img src="https://img.shields.io/github/issues/rlops/rlix" alt="GitHub issues">
   </a>
 
-  <a href="https://deepwiki.com/rlops/rlix" target="_blank">
-    <img src="https://deepwiki.com/badge.svg" alt="Ask DeepWiki">
+  <a href="https://github.com/rlops/rlix/blob/main/LICENSE">
+    <img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg" alt="License">
   </a>
+
 </p>
 
 </div>
 
-RL research often means running lots of experiments: trying new ideas, comparing settings, and running ablations. But when GPU capacity is tight, promising jobs can spend too long waiting to start. In long-horizon agentic RL, such as coding and computer-use agents, a few slow rollouts can hold everything up while many GPUs sit idle.
+RL research often means running lots of experiments: trying new ideas, comparing settings, and running ablations. When GPU capacity is tight, promising jobs can spend too long waiting to start. Even worse, in long-horizon agentic RL, such as coding and computer-use agents, a few slow rollouts can hold everything up while many GPUs sit idle.
 
 RLix helps you get more out of the GPUs you already have. It lets multiple RL jobs share GPU capacity more effectively, so you can run more experiments at once, spend less time waiting for GPUs, and improve GPU utilization without changing how each pipeline trains.
 

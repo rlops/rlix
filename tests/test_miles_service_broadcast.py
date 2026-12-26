@@ -126,8 +126,9 @@ class _FakeSharedStorage:
 class _Harness:
     def __init__(self, *, engine_indices, per_engine=1, sync_ref_factory=None):
         self.log: list = []
+        # run_sync_session returns the version it served; ``run`` asks for 7.
         factory = sync_ref_factory or (
-            lambda: _Ref(0, event_log=self.log, event=("sender_resolved",))
+            lambda: _Ref(7, event_log=self.log, event=("sender_resolved",))
         )
         self.cache_owner = _FakeCacheOwner(self.log, factory)
         self.manager = _FakeManager(engine_indices)
@@ -137,7 +138,7 @@ class _Harness:
         self.svc = cls(
             pipeline_id="pipe-test",
             cache_owner_actor=self.cache_owner,
-            rollout_manager=self.manager,
+            engine_pool=self.manager,
             rollout_num_gpus_per_engine=per_engine,
         )
 
@@ -203,7 +204,7 @@ class TestE2RankCursor(unittest.TestCase):
             _service_cls()(
                 pipeline_id="p",
                 cache_owner_actor=object(),
-                rollout_manager=object(),
+                engine_pool=object(),
                 rollout_num_gpus_per_engine=0,
             )
 

@@ -1,11 +1,12 @@
 """AST-level ordering assertions for the rlix#42 sync-under-load bracket
 in ``MilesCoordinator.sync_base_weights_to_active``.
 
-The bracket mirrors shrink_engines' proven quiesce ordering so
-finalize's /flush_cache cannot race live router dispatch: router
-admission closes (unregister_from_router) and in-flight work aborts
-(_abort_engines) BEFORE the sync RPC; routing re-activates + the abort
-idempotency cache resets in a ``finally``.
+finalize's /flush_cache cannot succeed while the router keeps sending
+requests, so the bracket closes routing and drains the engines
+(``EnginePool.quiesce_for_sync``) BEFORE the sync RPC and restores routing
+(``EnginePool.register_router_if_active``) in a ``finally``. The whole
+bracket runs under ``_engine_memory_lock`` (rlix#46) so a shrink cannot
+release an engine in the middle of it.
 
 Follows the repo's AST-test pattern (cf.
 test_miles_model_update_service_cleanup.py) so it runs without ray.
@@ -47,52 +48,41 @@ def _first_line_calling(fn: ast.FunctionDef, attr: str) -> int:
     return min(lines)
 
 
+def _sync_try(fn: ast.FunctionDef) -> ast.Try:
+    try_nodes = [
+        node
+        for node in ast.walk(fn)
+        if isinstance(node, ast.Try)
+        and any(_calls_attr(stmt, "sync_selected_workers") for stmt in node.body)
+    ]
+    assert try_nodes, "sync RPC must be wrapped in try/finally"
+    return try_nodes[0]
+
+
 def test_quiesce_happens_before_the_sync_rpc() -> None:
     fn = _load_sync_base_fn()
-    unregister_line = _first_line_calling(fn, "unregister_from_router")
-    abort_line = _first_line_calling(fn, "_abort_engines")
+    quiesce_line = _first_line_calling(fn, "quiesce_for_sync")
     sync_line = _first_line_calling(fn, "sync_selected_workers")
-    assert unregister_line < abort_line < sync_line, (
-        "bracket order must be unregister_from_router -> _abort_engines -> "
-        f"sync_selected_workers (got lines {unregister_line}, {abort_line}, "
-        f"{sync_line})"
+    assert quiesce_line < sync_line, (
+        "bracket order must be quiesce_for_sync -> sync_selected_workers "
+        f"(got lines {quiesce_line}, {sync_line})"
     )
 
 
 def test_quiesce_is_inside_the_guarded_region() -> None:
-    # codex impl-r11 high #1: a failure in unregister/abort must still
-    # reach the re-register finally — so BOTH must live in the try body.
-    fn = _load_sync_base_fn()
-    try_nodes = [
-        node
-        for node in ast.walk(fn)
-        if isinstance(node, ast.Try)
-        and any(_calls_attr(stmt, "sync_selected_workers") for stmt in node.body)
-    ]
-    assert try_nodes, "sync RPC must be wrapped in try/finally"
-    outer = try_nodes[0]
+    # A failure while closing routing or draining must still reach the
+    # re-register finally, so the quiesce lives in the try body.
+    outer = _sync_try(_load_sync_base_fn())
     assert any(
-        _calls_attr(stmt, "unregister_from_router") for stmt in outer.body
-    ), "unregister_from_router must be inside the try body"
-    assert any(
-        _calls_attr(stmt, "_abort_engines") for stmt in outer.body
-    ), "_abort_engines must be inside the try body"
+        _calls_attr(stmt, "quiesce_for_sync") for stmt in outer.body
+    ), "quiesce_for_sync must be inside the try body"
 
 
 def test_reregister_lives_in_finally_and_is_not_activate_routing() -> None:
-    fn = _load_sync_base_fn()
-    try_nodes = [
-        node
-        for node in ast.walk(fn)
-        if isinstance(node, ast.Try)
-        and any(_calls_attr(stmt, "sync_selected_workers") for stmt in node.body)
-    ]
-    assert try_nodes, "sync RPC must be wrapped in try/finally"
-    outer = try_nodes[0]
-    # codex impl-r11 high #2 + impl-r13 TOCTOU: the re-register must be
-    # the manager-side ATOMIC register_router_if_active (state check and
-    # /add_worker in one serialized manager call) — never activate_routing
-    # (loading-only INIT transition) nor a raw per-engine register after a
+    outer = _sync_try(_load_sync_base_fn())
+    # The re-register must be EnginePool.register_router_if_active (state
+    # check and /add_worker in one pool call), never activate_routing
+    # (loading-only transition) nor a raw per-engine register after a
     # separate state read.
     assert any(
         _calls_attr(stmt, "register_router_if_active") for stmt in outer.finalbody
@@ -102,7 +92,25 @@ def test_reregister_lives_in_finally_and_is_not_activate_routing() -> None:
     ), "activate_routing must NOT be used for still-active engines"
     assert not any(
         _calls_attr(stmt, "register_with_router") for stmt in outer.finalbody
-    ), "raw per-engine register_with_router in the finally is a TOCTOU (impl-r13)"
+    ), "raw per-engine register_with_router in the finally is a TOCTOU"
+
+
+def test_the_whole_bracket_runs_under_the_engine_memory_lock() -> None:
+    # rlix#46: without this lock a shrink can release an engine while
+    # weights are written to it, or between the sync and the re-register.
+    fn = _load_sync_base_fn()
+    outer = _sync_try(fn)
+    lock_withs = [
+        node
+        for node in ast.walk(fn)
+        if isinstance(node, ast.With)
+        and any(
+            isinstance(arg, ast.Constant) and arg.value == "_engine_memory_lock"
+            for item in node.items
+            for arg in ast.walk(item.context_expr)
+        )
+    ]
+    assert lock_withs, "sync_base_weights_to_active must take _engine_memory_lock"
     assert any(
-        _calls_attr(stmt, "_reset_abort_idempotency_for") for stmt in outer.finalbody
-    ), "_reset_abort_idempotency_for must run from the finally block"
+        outer in list(ast.walk(node)) for node in lock_withs
+    ), "the quiesce / sync / re-register try must be inside the _engine_memory_lock block"

@@ -56,6 +56,18 @@ from rlix.utils.ray import get_actor_or_raise
 
 logger = logging.getLogger(__name__)
 
+# How often to log that a pipeline is still waiting for its rollout GPUs.
+_GPU_WAIT_WARN_INTERVAL_S: float = 300.0
+
+
+def _rollout_step_target(miles_args) -> int:
+    """Per-rollout step-target estimate for the scheduler's gap-ratio planner.
+
+    Unit is group count (one prompt's sample set), i.e. ``rollout_batch_size``,
+    matching the per-rollout demand signal in ``signal_rollout_demand``.
+    """
+    return max(int(getattr(miles_args, "rollout_batch_size", 1)), 1)
+
 
 def _assert_uniform_engine_gpu_counts(sglang_config: Any, per_engine: int) -> None:
     """rlix#42 v7 uniformity startup guard.
@@ -113,6 +125,9 @@ class MilesPipeline:
         self._coordinator_handle = None
         self._train_group = None
         self._rollout_manager = None
+        # Resizes the engines. Separate from the rollout manager, which cannot
+        # answer calls while it is running a rollout.
+        self._engine_pool = None
         self._cache_owner_actor = None
         self._scheduler = None  # central rlix scheduler handle
         self._initialized: bool = False
@@ -140,10 +155,14 @@ class MilesPipeline:
             return
         try:
             from miles.utils.rlix_validation import assert_rlix_topology
-        except Exception as exc:  # noqa: BLE001
+        except ModuleNotFoundError as exc:
+            # miles not installed (test/dev fixture). A partial or broken
+            # install raises ImportError/SyntaxError and must NOT be swallowed
+            # here — in production miles is always importable, so those signal
+            # a real bug and should fail fast.
             logger.warning(
-                "MilesPipeline: miles.utils.rlix_validation unavailable; "
-                "skipping startup validation: %r",
+                "MilesPipeline: miles not installed; skipping F10 startup "
+                "validation (test-fixture path): %r",
                 exc,
             )
             return
@@ -378,7 +397,8 @@ class MilesPipeline:
         logger.info("[MilesPipeline] phaseB step3: RolloutManager.remote done")
 
         logger.info("[MilesPipeline] phaseB step4: get_engine_count start")
-        engine_count = int(ray.get(self._rollout_manager.get_engine_count.remote()))
+        self._engine_pool = ray.get(self._rollout_manager.get_engine_pool.remote())
+        engine_count = int(ray.get(self._engine_pool.get_engine_count.remote()))
         logger.info("[MilesPipeline] phaseB step4: get_engine_count done count=%d", engine_count)
         self._declared_engine_count = engine_count
 
@@ -402,7 +422,7 @@ class MilesPipeline:
                 full_engine_indices,
             )
             ray.get(
-                self._rollout_manager.finish_init_offload.remote(
+                self._engine_pool.finish_init_offload.remote(
                     full_engine_indices
                 )
             )
@@ -460,7 +480,7 @@ class MilesPipeline:
         ray.get(
             self._coordinator_handle.register_model_update_resources.remote(
                 cache_owner_actor=self._cache_owner_actor,
-                rollout_manager=self._rollout_manager,
+                engine_pool=self._engine_pool,
                 train_gpu_ids=train_gpu_ids,
                 infer_gpu_ids=infer_gpu_ids,
                 rollout_num_gpus_per_engine=per_engine,
@@ -558,13 +578,8 @@ class MilesPipeline:
             )
         # The scheduler's gap-ratio planner skips GENERATION clusters with
         # both progress=0 AND step_target_estimate=None, hanging the request.
-        # Estimate per-rollout trajectory demand from miles_args:
-        #   rollout_batch_size × n_samples_per_prompt
-        gen_step_target_estimate = max(
-            int(getattr(miles_args, "rollout_batch_size", 1))
-            * int(getattr(miles_args, "n_samples_per_prompt", 1)),
-            1,
-        )
+        # Use the same group-count unit as the per-rollout demand signal.
+        gen_step_target_estimate = _rollout_step_target(miles_args)
         regranted = self._request_cluster_gpus(
             cluster_id=self._actor_infer_cluster_id,
             priority=Priority.GENERATION,
@@ -582,7 +597,7 @@ class MilesPipeline:
     # ------------------------------------------------------------------
 
     def _wait_for_overlap_engines_offloaded(self, allocated_train_gpus, *, timeout_s: float = 60.0) -> None:
-        """After scheduler grants actor_train, poll the rollout manager
+        """After scheduler grants actor_train, poll the engine pool
         until the engines on overlap GPUs have transitioned to ``offloaded``.
 
         After the rollout engines report ``offloaded`` / ``shell``, this
@@ -593,43 +608,13 @@ class MilesPipeline:
         per-process/server_info diagnostics during ``shrink_engines`` for
         attribution.
         """
-        rollout_manager = getattr(self, "_rollout_manager", None)
-        if rollout_manager is None:
+        engine_pool = getattr(self, "_engine_pool", None)
+        if engine_pool is None:
             return
-        miles_args = self._pipeline_config.miles_args
-        per_engine = max(int(getattr(miles_args, "rollout_num_gpus_per_engine", 1)), 1)
-        # M11.2 multi-pipeline fix: physical GPU IDs are absolute machine
-        # indices, but the RolloutManager uses LOCAL engine indices
-        # (0..N-1) within this pipeline's infer pool. Convert physical →
-        # local by subtracting the infer pool's first physical GPU.
-        # M11.1 single-pipeline pool was [0..rollout_num_gpus-1], so
-        # ``g // per_engine`` happened to equal the local engine index;
-        # for M11.2 P2 (pool [2,3]), ``2 // 1 = 2`` is wrong (no engine
-        # at local index 2). Read the infer mapping from
-        # cluster_device_mappings, fall back to range(rollout_num_gpus)
-        # for backward compat.
-        cluster_mappings = (
-            getattr(self._pipeline_config, "cluster_device_mappings", None) or {}
+        overlap_engine_indices, overlap_gpu_ids = self._resolve_overlap_infer_engines(
+            allocated_train_gpus
         )
-        infer_mapping = list(
-            cluster_mappings.get(
-                "actor_infer", list(range(int(miles_args.rollout_num_gpus)))
-            )
-        )
-        infer_first = min(infer_mapping) if infer_mapping else 0
-        # rlix#42 disjoint-topology guard: only train GPUs that actually
-        # sit inside the infer pool have overlap engines to wait for. A
-        # dedicated-train GPU (disjoint mapping) has none — silently
-        # skipping it is correct, and prevents nonsense engine indices
-        # like (0 - infer_first) // per_engine == -1.
-        overlap_train_gpus = [
-            int(g) for g in allocated_train_gpus if int(g) in set(infer_mapping)
-        ]
-        target_indices = sorted(
-            {(g - infer_first) // per_engine for g in overlap_train_gpus}
-        )
-        target_gpu_ids = sorted(overlap_train_gpus)
-        if not target_indices:
+        if not overlap_engine_indices:
             return
 
         # Phase 1: wait for engine state transitions to "offloaded" / "shell".
@@ -638,26 +623,24 @@ class MilesPipeline:
         while time.time() < deadline:
             try:
                 states = ray.get(
-                    rollout_manager.get_engine_states.remote(target_indices)
+                    engine_pool.get_engine_states.remote(overlap_engine_indices)
                 )
             except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "_wait_for_overlap_engines_offloaded: get_engine_states failed: %r", exc
-                )
-                return
-            uniq = {states.get(i, "?") for i in target_indices}
+                raise RuntimeError(
+                    "_wait_for_overlap_engines_offloaded: get_engine_states failed"
+                ) from exc
+            uniq = {states.get(i, "?") for i in overlap_engine_indices}
             if uniq.issubset({"offloaded", "shell"}):
                 logger.info(
                     "_wait_for_overlap_engines_offloaded: engines %s reached state=%s",
-                    target_indices, uniq,
+                    overlap_engine_indices, uniq,
                 )
                 break
             time.sleep(0.1)
         else:
-            logger.warning(
-                "_wait_for_overlap_engines_offloaded: state timeout after %.1fs; "
-                "engines %s still in state=%r",
-                timeout_s, target_indices, uniq,
+            raise RuntimeError(
+                "_wait_for_overlap_engines_offloaded: state timeout after "
+                f"{timeout_s:.1f}s; engines {overlap_engine_indices} still in state={uniq!r}"
             )
 
         # Phase 2: whole-GPU residual availability hard gate. This is
@@ -665,7 +648,7 @@ class MilesPipeline:
         # non-child/orphan/co-tenant VRAM (Megatron/Miles/vLLM/etc.) on the
         # GPUs that must be clear before actor_train wakes up.
         threshold_gb = parse_env_positive_float("MILES_MAX_RESIDUAL_GPU_MEM_GB", 13.0)
-        max_used_gb = self._probe_max_used_gpu_mem_gb(target_gpu_ids)
+        max_used_gb = self._probe_max_used_gpu_mem_gb(overlap_gpu_ids)
         if max_used_gb is None:
             logger.warning(
                 "_wait_for_overlap_engines_offloaded: nvidia-smi probe unavailable; "
@@ -676,13 +659,13 @@ class MilesPipeline:
             "_wait_for_overlap_engines_offloaded: whole-GPU mem used max=%.2f GB "
             "across overlap GPUs %s threshold=%.2f GB",
             max_used_gb,
-            target_gpu_ids,
+            overlap_gpu_ids,
             threshold_gb,
         )
         if max_used_gb > threshold_gb:
             raise RuntimeError(
                 f"Post-offload whole-GPU residual {max_used_gb:.2f} GiB exceeds "
-                f"threshold {threshold_gb:.2f} GiB on overlap GPUs {target_gpu_ids}. "
+                f"threshold {threshold_gb:.2f} GiB on overlap GPUs {overlap_gpu_ids}. "
                 "GPU was not sufficiently cleared before wake_up; this whole-GPU "
                 "check may be caused by non-SGLang co-tenants such as "
                 "Megatron/Miles/vLLM/orphan processes. SGLang per-engine "
@@ -794,19 +777,17 @@ class MilesPipeline:
     def shutdown_hard(self) -> None:
         # Order: kill SGLang server trees first (CUDA context), then train
         # actors, then release per-cluster_id ledger.
-        if self._rollout_manager is not None:
+        if self._engine_pool is not None:
             try:
-                # R11-F3: bound the outer ray.get so a wedged manager
-                # cannot block ledger release. Inner per-engine
-                # shutdown.remote already has its own 10s timeout
-                # (rollout.py:1013); 30s here is the worst-case bound
-                # for N parallel engine shutdowns plus monitor stop.
-                ray.get(
-                    self._rollout_manager.shutdown_hard.remote(),
-                    timeout=30.0,
-                )
+                # R11-F3: bound the outer ray.get so a wedged pool cannot
+                # block ledger release. Each engine shutdown already has its
+                # own 10s timeout.
+                ray.get(self._engine_pool.shutdown_hard.remote(), timeout=30.0)
             except Exception as exc:  # noqa: BLE001
-                logger.warning("shutdown_hard: rollout_manager failed: %r", exc)
+                logger.warning("shutdown_hard: engine_pool failed: %r", exc)
+            self._engine_pool = None
+
+        if self._rollout_manager is not None:
             try:
                 ray.kill(self._rollout_manager, no_restart=True)
             except Exception as exc:  # noqa: BLE001
@@ -940,29 +921,84 @@ class MilesPipeline:
         scheduler = self._get_scheduler_handle(silent_on_missing=True)
         if scheduler is None:
             return
-        try:
-            ray.get(
-                scheduler.request_gpus.remote(
-                    cluster_id=self._actor_infer_cluster_id,
-                    priority=Priority.GENERATION,
-                    global_step=int(rollout_id),
-                    step_target_estimate=int(step_target),
-                ),
-                timeout=60.0,
-            )
-            logger.info(
-                "[MilesPipeline] signal_rollout_demand rollout_id=%d step_target=%d pipeline_id=%s",
-                int(rollout_id), int(step_target), self._pipeline_id,
-            )
-        except Exception as exc:  # noqa: BLE001
+        request = scheduler.request_gpus.remote(
+            cluster_id=self._actor_infer_cluster_id,
+            priority=Priority.GENERATION,
+            global_step=int(rollout_id),
+            step_target_estimate=int(step_target),
+        )
+        # Wait as long as it takes: another pipeline may really be using the
+        # GPUs, and starting a rollout without an engine blocks RolloutManager,
+        # so the scheduler can no longer expand this pipeline. Scheduler errors
+        # are raised for the same reason.
+        waited_s = 0.0
+        while not ray.wait([request], timeout=_GPU_WAIT_WARN_INTERVAL_S)[0]:
+            waited_s += _GPU_WAIT_WARN_INTERVAL_S
             logger.warning(
-                "signal_rollout_demand(rollout_id=%d) failed: %r",
-                int(rollout_id), exc,
+                "still waiting for GPUs after %.0f min (pipeline_id=%s, rollout_id=%d)",
+                waited_s / 60, self._pipeline_id, int(rollout_id),
             )
+        ray.get(request)
+        logger.info(
+            "[MilesPipeline] signal_rollout_demand rollout_id=%d step_target=%d pipeline_id=%s",
+            int(rollout_id), int(step_target), self._pipeline_id,
+        )
 
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+
+    def _resolve_overlap_infer_engines(
+        self, allocated_train_gpus
+    ) -> tuple[list[int], list[int]]:
+        """Resolve train GPUs to local inference-engine indices.
+
+        ``allocated_train_gpus`` contains physical GPU IDs granted to the
+        training actors. The rollout manager addresses inference engines by
+        local engine index within this pipeline's ``actor_infer`` placement.
+
+        The inference placement is read from
+        ``pipeline_config.cluster_device_mappings["actor_infer"]`` when
+        present, and falls back to ``range(rollout_num_gpus)`` for older
+        configs. GPUs are grouped into engines in placement order, with
+        ``rollout_num_gpus_per_engine`` GPUs per engine. The return value is
+        ``(overlap_engine_indices, overlap_gpu_ids)`` for the train GPUs that
+        are also part of the inference placement.
+        """
+        miles_args = self._pipeline_config.miles_args
+        cluster_mappings = (
+            getattr(self._pipeline_config, "cluster_device_mappings", None) or {}
+        )
+        infer_mapping = list(
+            cluster_mappings.get(
+                "actor_infer", list(range(int(miles_args.rollout_num_gpus)))
+            )
+        )
+        if not infer_mapping:
+            return [], []
+        per_engine = max(
+            int(getattr(miles_args, "rollout_num_gpus_per_engine", 1)), 1
+        )
+        if len(infer_mapping) % per_engine != 0:
+            raise RuntimeError(
+                "actor_infer GPU mapping length must be divisible by "
+                f"rollout_num_gpus_per_engine: mapping={infer_mapping}, "
+                f"per_engine={per_engine}"
+            )
+
+        gpu_to_engine = {
+            int(gpu): local_idx // per_engine
+            for local_idx, gpu in enumerate(infer_mapping)
+        }
+        overlap_gpu_ids = sorted(
+            int(gpu)
+            for gpu in set(allocated_train_gpus)
+            if int(gpu) in gpu_to_engine
+        )
+        overlap_engine_indices = sorted(
+            {gpu_to_engine[gpu] for gpu in overlap_gpu_ids}
+        )
+        return overlap_engine_indices, overlap_gpu_ids
 
     def _request_cluster_gpus(
         self,

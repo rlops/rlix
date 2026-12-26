@@ -16,16 +16,18 @@ _expand_workers + create_pipeline_actor.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import math
 import os
 import threading
 import time
 from copy import deepcopy
-from typing import Any, Dict, List, Optional, Set, TypeVar
+from typing import Any, Dict, Iterator, List, Optional, Set, TypeVar
 
 import ray
 
+from rlix.pipeline.utils import validate_resize_params
 from rlix.protocol.coordinator import Coordinator
 from rlix.protocol.types import (
     ACTOR_TRAIN_CLUSTER_NAME,
@@ -38,7 +40,7 @@ from rlix.protocol.types import (
     get_pipeline_namespace,
 )
 from rlix.protocol.validation import validate_pipeline_id
-from rlix.utils.env import parse_env_positive_float, pipeline_identity_env_vars
+from rlix.utils.env import parse_env_positive_float, parse_env_timeout_s, pipeline_identity_env_vars
 from rlix.utils.ray import get_actor_or_raise
 
 logger = logging.getLogger(__name__)
@@ -197,6 +199,43 @@ _T = TypeVar("_T")
 # audit checkboxes (Phase 1 / Phase 2) start unchecked.
 _MILES_PIPELINE_ACTOR_MAX_CONCURRENCY: int = 2
 
+# F20 lock-discipline hardening: bound _resize_sync_lock acquisition the same
+# way PipelineCoordinator does (same env var, default 180s) so a wedged holder
+# surfaces as a RuntimeError instead of blocking callers forever.
+_RESIZE_LOCK_TIMEOUT_S: Optional[float] = parse_env_timeout_s("RLIX_RESIZE_LOCK_TIMEOUT_S", default_s=180.0)
+# Shared budget for ONE whole shrink/expand operation: lock waits and every
+# resize-chain Ray RPC (shrink_engines / get_engine_states / expand_engines /
+# sync_selected_workers / activate_routing) draw down from a single monotonic
+# deadline started at op entry, so this value bounds the chain, not each hop.
+# Default leaves margin over the service-internal
+# ROLL_SELECTIVE_MODEL_UPDATE_TIMEOUT_S (150s) and the shrink-side drain
+# (30s). <=0 in the env disables the bound (parse_env_timeout_s -> None,
+# which ray.get treats as "wait indefinitely").
+# Ordering invariant: this per-op budget MUST stay below the scheduler-side
+# RLIX_RESIZE_RPC_TIMEOUT_S backstop (default 300s in
+# rlix/scheduler/scheduler.py), so a slow resize surfaces as a bounded
+# per-pipeline error before the scheduler's fail-fast shutdown fires.
+_RESIZE_OP_TIMEOUT_S: Optional[float] = parse_env_timeout_s("MILES_RESIZE_RPC_TIMEOUT_S", default_s=180.0)
+
+
+def _resize_op_deadline() -> Optional[float]:
+    """Start the shared per-op budget; ``None`` when the bound is disabled."""
+    if _RESIZE_OP_TIMEOUT_S is None:
+        return None
+    return time.monotonic() + _RESIZE_OP_TIMEOUT_S
+
+
+def _remaining_op_budget_s(deadline: Optional[float], op: str) -> Optional[float]:
+    if deadline is None:
+        return None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise RuntimeError(
+            f"{op} exceeded the {_RESIZE_OP_TIMEOUT_S}s resize op budget; "
+            f"set MILES_RESIZE_RPC_TIMEOUT_S to adjust (<=0 disables)"
+        )
+    return remaining
+
 
 def _build_pipeline_env_vars(*, pipeline_id: str, ray_namespace: str) -> Dict[str, str]:
     """Mirror PipelineCoordinator's pipeline_identity_env_vars for MILES.
@@ -219,7 +258,7 @@ class MilesCoordinator(Coordinator):
     """RLix coordinator for the MILES backend.
 
     Constructed by :func:`create_pipeline_actor` upstream (driver). The
-    MILES variant injects the cache_owner actor handle + RolloutManager
+    MILES variant injects the cache_owner actor handle + EnginePool
     handle (F107 / X2) so :class:`MilesModelUpdateService` can be
     constructed lazily without ``ray.get_actor`` lookups.
     """
@@ -286,6 +325,12 @@ class MilesCoordinator(Coordinator):
         # resize_infer + _expand_workers / _shrink_workers atomic
         # mutation of _active_engine_indices and _cache_ready_step.
         self._resize_sync_lock = threading.Lock()
+        # Serializes shrink against the active-set weight sync. Both run their
+        # RPCs outside _resize_sync_lock (R10-F1), and shrink releases engine
+        # memory before it updates _active_engine_indices, so without this a
+        # sync can still target the engine and write into freed GPU memory.
+        # Always taken before _resize_sync_lock.
+        self._engine_memory_lock = threading.Lock()
         # Progress aggregation lock — distinct from resize, separate
         # state.
         self._progress_lock = threading.Lock()
@@ -426,6 +471,40 @@ class MilesCoordinator(Coordinator):
     # F19 active-set bootstrap + resource registration (iter 22)
     # ------------------------------------------------------------------
 
+    def _resize_locked(
+        self, op: str, *, deadline: Optional[float] = None
+    ) -> contextlib.AbstractContextManager[None]:
+        """Acquire ``_resize_sync_lock`` with a bounded timeout (F20)."""
+        return self._locked("_resize_sync_lock", op, deadline=deadline)
+
+    @contextlib.contextmanager
+    def _locked(self, lock_name: str, op: str, *, deadline: Optional[float] = None) -> Iterator[None]:
+        """Acquire the coordinator lock ``lock_name`` with a bounded timeout.
+
+        Mirrors PipelineCoordinator's ``_RESIZE_LOCK_TIMEOUT_S`` discipline:
+        a wedged holder (e.g. a stuck resize RPC on another thread) surfaces
+        as a RuntimeError instead of blocking the caller forever. When a
+        resize-op ``deadline`` is passed, the wait is further capped by the
+        op's remaining shared budget.
+        """
+        timeout_s = _RESIZE_LOCK_TIMEOUT_S
+        if deadline is not None:
+            remaining = _remaining_op_budget_s(deadline, op)
+            timeout_s = remaining if timeout_s is None else min(timeout_s, remaining)
+        lock: threading.Lock = getattr(self, lock_name)
+        acquired = lock.acquire(timeout=timeout_s if timeout_s is not None else -1)
+        if not acquired:
+            raise RuntimeError(
+                f"{op} timed out waiting for {lock_name} after "
+                f"{timeout_s}s (pipeline_id={self._pipeline_id!r}); "
+                f"set RLIX_RESIZE_LOCK_TIMEOUT_S / MILES_RESIZE_RPC_TIMEOUT_S "
+                f"to adjust (<=0 disables)"
+            )
+        try:
+            yield
+        finally:
+            lock.release()
+
     def bootstrap_active_engines(self, engine_indices: Set[int]) -> None:
         """F19 / scope X3: legitimate first call may pass an empty set.
 
@@ -433,7 +512,7 @@ class MilesCoordinator(Coordinator):
         even when the second call also uses an empty set; without it,
         set truthiness alone cannot distinguish the two cases.
         """
-        with self._resize_sync_lock:
+        with self._resize_locked("bootstrap_active_engines"):
             if self._active_engines_bootstrapped:
                 raise RuntimeError(
                     "bootstrap_active_engines called twice on the same "
@@ -450,14 +529,14 @@ class MilesCoordinator(Coordinator):
     def get_active_engines(self) -> frozenset[int]:
         """Read-only snapshot used by the pipeline init bootstrap
         consistency check (Step 7.3)."""
-        with self._resize_sync_lock:
+        with self._resize_locked("get_active_engines"):
             return frozenset(self._active_engine_indices)
 
     def register_model_update_resources(
         self,
         *,
         cache_owner_actor,
-        rollout_manager,
+        engine_pool,
         train_gpu_ids: Optional[List[int]] = None,
         infer_gpu_ids: Optional[List[int]] = None,
         rollout_num_gpus_per_engine: int = 1,
@@ -478,7 +557,7 @@ class MilesCoordinator(Coordinator):
         transport mode no classification runs; any other mode
         fail-fasts at sync time if topology was not registered.
         """
-        if cache_owner_actor is None or rollout_manager is None:
+        if cache_owner_actor is None or engine_pool is None:
             raise ValueError(
                 "register_model_update_resources requires both handles"
             )
@@ -507,24 +586,25 @@ class MilesCoordinator(Coordinator):
             infer_gpu_ids=list(infer_gpu_ids) if infer_gpu_ids is not None else None,
             per_engine=per_engine,
         )
-        # Capability probe (codex impl-r15): the sync-under-load bracket
-        # depends on the manager-side atomic register_router_if_active
-        # RPC. On a version-skewed deployment (new rlix + old miles) the
-        # missing method would only surface INSIDE the first sync's
-        # finally — after engines were already quiesced. Probe with an
-        # empty list at registration time so skew fails loud and early.
-        try:
-            ray.get(rollout_manager.register_router_if_active.remote([]))
-        except AttributeError as exc:
-            raise RuntimeError(
-                "rollout_manager lacks register_router_if_active — the miles "
-                "side of this deployment predates the rlix#42 sync-under-load "
-                "bracket; update miles (miles/ray/rollout.py) before running "
-                "RLix-mode weight sync"
-            ) from exc
+        # Capability probe: the sync-under-load bracket depends on two
+        # EnginePool calls (miles/ray/engine_pool.py). On a version-skewed
+        # deployment (new rlix + old miles) a missing method would only
+        # surface INSIDE the first sync — possibly after engines were
+        # already quiesced. Probe both with an empty list at registration
+        # time so skew fails loud and early.
+        for method in ("quiesce_for_sync", "register_router_if_active"):
+            try:
+                ray.get(getattr(engine_pool, method).remote([]))
+            except AttributeError as exc:
+                raise RuntimeError(
+                    f"engine_pool lacks {method} — the miles side of this "
+                    "deployment predates the rlix#42 sync-under-load bracket; "
+                    "update miles (miles/ray/engine_pool.py) before running "
+                    "RLix-mode weight sync"
+                ) from exc
         self._model_update_resources = {
             "cache_owner_actor": cache_owner_actor,
-            "rollout_manager": rollout_manager,
+            "engine_pool": engine_pool,
             "train_gpu_ids": (
                 sorted(int(g) for g in train_gpu_ids) if train_gpu_ids is not None else None
             ),
@@ -561,7 +641,7 @@ class MilesCoordinator(Coordinator):
         ``_cache_ready_step`` inside ``sync_base_weights_to_active``
         already, so this method is NOT used after init.
         """
-        with self._resize_sync_lock:
+        with self._resize_locked("publish_cache_ready_step"):
             self._cache_ready_step = int(step)
         return int(step)
 
@@ -587,7 +667,7 @@ class MilesCoordinator(Coordinator):
         ).remote(
             pipeline_id=self._pipeline_id,
             cache_owner_actor=self._model_update_resources["cache_owner_actor"],
-            rollout_manager=self._model_update_resources["rollout_manager"],
+            engine_pool=self._model_update_resources["engine_pool"],
             rollout_num_gpus_per_engine=int(
                 self._model_update_resources.get("rollout_num_gpus_per_engine", 1)
             ),
@@ -601,128 +681,107 @@ class MilesCoordinator(Coordinator):
         view. F40-compatible: ``step == -1`` is the init bootstrap
         path (cache_owner has built base buckets at init Step 4).
         """
-        with self._resize_sync_lock:
-            self._cache_ready_step = int(step)
-            target = frozenset(self._active_engine_indices)
-            if not target:
-                # No active engines — only state advance, no sync.
-                return int(step)
-            service = self._ensure_model_update_service()
-        # Run the sync OUTSIDE the resize lock so concurrent
-        # report_progress_from_scheduler / clear_progress_stream
-        # callers do not block on weight transport.
-        broadcast_set = self._broadcast_set_for(set(target))
-        # rlix#42 sync-under-load bracket (flush-timeout root cause):
-        # under the fully-async rollout, generation for the NEXT step is
-        # already live on these engines, and the router keeps dispatching
-        # new requests while finalize's /flush_cache waits for the queue
-        # to drain — a guaranteed 60 s timeout under real load. Mirror
-        # shrink_engines' proven ordering BEFORE the sync: close router
-        # admission (unregister raises on non-2xx, aborting the sync
-        # early rather than hanging in flush), then abort in-flight work
-        # (the router re-dispatches aborted requests afterwards — same
-        # contract the donor-shrink path relies on). Re-open admission in
-        # a finally: serving briefly-stale weights is recoverable,
-        # unrouted-forever engines are not.
-        rollout_manager = self._model_update_resources.get("rollout_manager")
-        handles = ray.get(rollout_manager.get_engine_handles.remote(sorted(target)))
-        sync_error: Exception | None = None
-        try:
-            # Quiesce INSIDE the guarded region so any failure — including
-            # a partial unregister or an abort error — still reaches the
-            # re-register finally (codex impl-r11 high #1).
-            ray.get([h.unregister_from_router.remote() for h in handles.values()])
-            ray.get(rollout_manager._abort_engines.remote(sorted(target)))
-            return int(
-                ray.get(
-                    service.sync_selected_workers.remote(
-                        sync_id=None,
-                        target_engine_indices=target,
-                        version=int(step),
-                        broadcast_local_ranks=broadcast_set,
-                    )
-                )
-            )
-        except Exception as exc:
-            sync_error = exc
-            logger.error("sync_base_weights_to_active failed: %r", exc)
-            raise
-        finally:
-            # Re-open router admission via the per-engine
-            # ``register_with_router`` — idempotent at the router (re-add
-            # discards from dead_workers), safe even for engines whose
-            # unregister never happened. NOT ``activate_routing``: that
-            # is the loading→active INIT transition and raises for these
-            # still-active engines (codex impl-r11 high #2).
-            # Concurrent-shrink guard (codex impl-r12/r13): a resize can
-            # shrink one of these engines while the sync is in flight
-            # (both flows RPC outside the lock by design, R10-F1). The
-            # state-check + register must be ATOMIC w.r.t. shrink, so
-            # both happen inside a single serialized manager call
-            # (``register_router_if_active`` — the manager actor is
-            # single-threaded, so no shrink can interleave between its
-            # state read and the /add_worker). The coordinator-side
-            # intent intersection under the lock is a cheap pre-filter
-            # only; the manager call is the authority.
-            reregister_error: Exception | None = None
+        with self._locked("_engine_memory_lock", "sync_base_weights_to_active"):
+            with self._resize_locked("sync_base_weights_to_active"):
+                self._cache_ready_step = int(step)
+                target = frozenset(self._active_engine_indices)
+                if not target:
+                    # No active engines — only state advance, no sync.
+                    return int(step)
+                service = self._ensure_model_update_service()
+                engine_pool = self._model_update_resources["engine_pool"]
+            # Run the sync OUTSIDE the resize lock so concurrent
+            # report_progress_from_scheduler / clear_progress_stream
+            # callers do not block on weight transport. It stays INSIDE
+            # ``_engine_memory_lock`` (rlix#46): a shrink cannot release
+            # an engine's memory while weights are being written to it,
+            # and the whole bracket below (close routing, drain, sync,
+            # re-open routing) is one unit with respect to shrink.
+            broadcast_set = self._broadcast_set_for(set(target))
+            # rlix#42 sync-under-load bracket (flush-timeout root cause):
+            # under the fully-async rollout, generation for the NEXT step
+            # is already live on these engines, and the router keeps
+            # dispatching new requests while finalize's /flush_cache waits
+            # for the queue to drain — a guaranteed 60 s timeout under
+            # real load. So close router admission and abort + drain the
+            # in-flight work BEFORE the sync (``quiesce_for_sync`` reuses
+            # the shrink path's ``_abort_and_drain``; the rollout code
+            # retries aborted requests). Re-open admission in a finally:
+            # serving briefly-stale weights is recoverable,
+            # unrouted-forever engines are not.
+            sync_error: Exception | None = None
             try:
-                with self._resize_sync_lock:
-                    still_intended = sorted(
-                        set(self._active_engine_indices) & set(target)
-                    )
-                reregistered = (
+                # Quiesce INSIDE the guarded region so any failure —
+                # including a partial unregister or a drain timeout —
+                # still reaches the re-register finally.
+                ray.get(engine_pool.quiesce_for_sync.remote(sorted(target)))
+                return int(
                     ray.get(
-                        rollout_manager.register_router_if_active.remote(
-                            still_intended
+                        service.sync_selected_workers.remote(
+                            sync_id=None,
+                            target_engine_indices=target,
+                            version=int(step),
+                            broadcast_local_ranks=broadcast_set,
                         )
                     )
-                    if still_intended
-                    else []
                 )
-                skipped = sorted(set(int(i) for i in target) - set(reregistered))
-                if skipped:
-                    logger.warning(
-                        "sync-under-load bracket: NOT re-registering %s "
-                        "(concurrently shrunk/offloaded or no longer intended "
-                        "active)",
-                        skipped,
+            except Exception as exc:
+                sync_error = exc
+                logger.error("sync_base_weights_to_active failed: %r", exc)
+                raise
+            finally:
+                # Re-open router admission. NOT ``activate_routing``: that
+                # is the loading→active transition and raises for these
+                # still-active engines. ``register_router_if_active`` does
+                # the state check and the /add_worker inside one
+                # EnginePool call, so it can never route to an engine that
+                # is not ``active``. ``_engine_memory_lock`` already keeps
+                # shrink out of this bracket; the state check stays as the
+                # authority in case that ever changes.
+                reregister_error: Exception | None = None
+                try:
+                    with self._resize_locked("sync_base_weights_to_active(re-register)"):
+                        still_intended = sorted(
+                            set(self._active_engine_indices) & set(target)
+                        )
+                    reregistered = (
+                        ray.get(
+                            engine_pool.register_router_if_active.remote(
+                                still_intended
+                            )
+                        )
+                        if still_intended
+                        else []
                     )
-            except Exception as exc:  # noqa: BLE001
-                reregister_error = exc
-                logger.error(
-                    "sync-under-load bracket: failed to re-register router "
-                    "workers for %s: %r",
-                    sorted(target),
-                    exc,
-                )
-            # Independently best-effort: reset the abort-idempotency cache
-            # so a future genuine shrink re-aborts any in-flights that
-            # arrive from now on (these engines stay ACTIVE — shrink's
-            # release-on-offload path never fires for this bracket).
-            try:
-                ray.get(
-                    rollout_manager._reset_abort_idempotency_for.remote(sorted(target))
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.error(
-                    "sync-under-load bracket: failed to reset abort "
-                    "idempotency for %s: %r",
-                    sorted(target),
-                    exc,
-                )
-            # codex impl-r14: a re-registration FAILURE (exception — not
-            # the legitimate skipped-because-shrunk case) must never let a
-            # successful sync report success: the engines would stay
-            # intended-active yet unroutable, silently suspending
-            # generation. Escalate unless an earlier exception is already
-            # propagating (then keep the original as the primary error).
-            if reregister_error is not None and sync_error is None:
-                raise RuntimeError(
-                    "sync_base_weights_to_active: sync succeeded but router "
-                    f"re-registration failed for targets {sorted(target)}; "
-                    "engines may be unroutable — failing fast rather than "
-                    "reporting a healthy sync"
-                ) from reregister_error
+                    skipped = sorted(set(int(i) for i in target) - set(reregistered))
+                    if skipped:
+                        logger.warning(
+                            "sync-under-load bracket: NOT re-registering %s "
+                            "(not active in the engine pool or no longer "
+                            "intended active)",
+                            skipped,
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    reregister_error = exc
+                    logger.error(
+                        "sync-under-load bracket: failed to re-register router "
+                        "workers for %s: %r",
+                        sorted(target),
+                        exc,
+                    )
+                # A re-registration FAILURE (exception — not the legitimate
+                # skipped case) must never let a successful sync report
+                # success: the engines would stay intended-active yet
+                # unroutable, silently suspending generation. Escalate
+                # unless an earlier exception is already propagating (then
+                # keep the original as the primary error).
+                if reregister_error is not None and sync_error is None:
+                    raise RuntimeError(
+                        "sync_base_weights_to_active: sync succeeded but router "
+                        f"re-registration failed for targets {sorted(target)}; "
+                        "engines may be unroutable — failing fast rather than "
+                        "reporting a healthy sync"
+                    ) from reregister_error
 
     # ------------------------------------------------------------------
     # F22 / F37 / F40 resize_infer + _expand_workers (iter 23)
@@ -743,7 +802,13 @@ class MilesCoordinator(Coordinator):
         (``get_active_engines``, ``publish_cache_ready_step``,
         ``sync_base_weights_to_active``) no longer queue behind the
         full RPC chain.
+
+        Contract: exactly one of {dp_ranks_to_remove, dp_ranks_to_add} must
+        be non-empty (same as PipelineCoordinator.resize_infer). The
+        scheduler's _execute_resize_calls already issues shrinks and expands
+        as separate RPCs; a mixed call indicates a caller bug.
         """
+        validate_resize_params(dp_ranks_to_remove, dp_ranks_to_add)
         if dp_ranks_to_remove:
             self._shrink_workers(set(int(i) for i in dp_ranks_to_remove))
         if dp_ranks_to_add:
@@ -753,11 +818,12 @@ class MilesCoordinator(Coordinator):
         return ActionResponse(success=True)
 
     def _shrink_workers(self, engine_indices: Set[int]) -> None:
+        deadline = _resize_op_deadline()
         # Snapshot under lock — only to read shared state; the Ray RPC
         # runs without the lock held (R10-F1).
-        with self._resize_sync_lock:
-            rollout_manager = self._model_update_resources.get("rollout_manager")
-            if rollout_manager is None:
+        with self._resize_locked("_shrink_workers(snapshot)", deadline=deadline):
+            engine_pool = self._model_update_resources.get("engine_pool")
+            if engine_pool is None:
                 raise RuntimeError("resource registration missing for shrink")
         # RPC outside the lock.
         # Whole-GPU residual threshold (GiB). Miles shrink_engines logs
@@ -770,29 +836,32 @@ class MilesCoordinator(Coordinator):
         residual_threshold_gb = parse_env_positive_float(
             "MILES_MAX_RESIDUAL_GPU_MEM_GB", 13.0
         )
-        shrunk = ray.get(
-            rollout_manager.shrink_engines.remote(
-                sorted(engine_indices),
-                post_sleep_vram_threshold_gb=residual_threshold_gb,
+        with self._locked("_engine_memory_lock", "_shrink_workers(shrink_engines)", deadline=deadline):
+            shrunk = ray.get(
+                engine_pool.shrink_engines.remote(
+                    sorted(engine_indices),
+                    post_sleep_vram_threshold_gb=residual_threshold_gb,
+                ),
+                timeout=_remaining_op_budget_s(deadline, "_shrink_workers(shrink_engines)"),
             )
-        )
-        logger.info(
-            "[MilesCoordinator] shrink_engines complete pipeline_id=%s "
-            "engine_indices=%s whole_gpu_residual_threshold=%.1f GB "
-            "(whole-GPU hard gate runs in MilesPipeline; Miles shrink logs SGLang diagnostics)",
-            self._pipeline_id,
-            sorted(shrunk),
-            residual_threshold_gb,
-        )
-        # Commit under lock.
-        with self._resize_sync_lock:
-            self._active_engine_indices -= engine_indices
+            logger.info(
+                "[MilesCoordinator] shrink_engines complete pipeline_id=%s "
+                "engine_indices=%s whole_gpu_residual_threshold=%.1f GB "
+                "(whole-GPU hard gate runs in MilesPipeline; Miles shrink logs SGLang diagnostics)",
+                self._pipeline_id,
+                sorted(shrunk),
+                residual_threshold_gb,
+            )
+            # Commit under lock.
+            with self._resize_locked("_shrink_workers(commit)", deadline=deadline):
+                self._active_engine_indices -= engine_indices
 
     def _expand_workers(self, engine_indices: Set[int]) -> None:
+        deadline = _resize_op_deadline()
         # Phase 1 — Snapshot under lock (R10-F1).
-        with self._resize_sync_lock:
-            rollout_manager = self._model_update_resources.get("rollout_manager")
-            if rollout_manager is None:
+        with self._resize_locked("_expand_workers(snapshot)", deadline=deadline):
+            engine_pool = self._model_update_resources.get("engine_pool")
+            if engine_pool is None:
                 raise RuntimeError("resource registration missing for expand")
             # F22 ordering: pipeline must have called publish_cache_ready_step
             # (init Step 6.6) before the FIRST runtime expand.
@@ -805,12 +874,12 @@ class MilesCoordinator(Coordinator):
             service = self._ensure_model_update_service()
 
         # Phase 2 — RPC chain WITHOUT the lock held. Read entry-state
-        # snapshot so we dispatch INIT vs Runtime; the rollout manager
-        # is itself a Ray actor with internal serialization, so racing
-        # this read against another resize_infer is safe at the
-        # manager layer.
+        # snapshot so we dispatch INIT vs Runtime; the engine pool is
+        # itself a Ray actor with internal serialization, so racing this
+        # read against another resize_infer is safe at the pool layer.
         states = ray.get(
-            rollout_manager.get_engine_states.remote(sorted(engine_indices))
+            engine_pool.get_engine_states.remote(sorted(engine_indices)),
+            timeout=_remaining_op_budget_s(deadline, "_expand_workers(get_engine_states)"),
         )
         unique_states = {states[idx] for idx in engine_indices}
         if unique_states == {"shell"}:
@@ -831,8 +900,7 @@ class MilesCoordinator(Coordinator):
             # behind the coordinator's back). Raise so the regression
             # surfaces in the smoke log. Standalone miles (env unset)
             # still gets the hatch as the documented happy path.
-            import os as _os
-            if _os.environ.get("MILES_INIT_DEFER_ADD_WORKER") == "1":
+            if os.environ.get("MILES_INIT_DEFER_ADD_WORKER") == "1":
                 raise RuntimeError(
                     "_expand_workers: engines already 'active' under "
                     "MILES_INIT_DEFER_ADD_WORKER=1 (Option β); expected "
@@ -848,7 +916,7 @@ class MilesCoordinator(Coordinator):
             # base v=-1 sync was driven from MilesPipeline init step7,
             # and routing is alive (RolloutManager.add_worker fired
             # during start_rollout_servers).
-            with self._resize_sync_lock:
+            with self._resize_locked("_expand_workers(already-active commit)", deadline=deadline):
                 self._active_engine_indices |= set(engine_indices)
             logger.info(
                 "[MilesCoordinator] _expand_workers: engines already 'active' "
@@ -866,19 +934,26 @@ class MilesCoordinator(Coordinator):
         # F40 Runtime branch: wake → service.sync_selected_workers →
         # activate_routing.
         broadcast_set = self._broadcast_set_for(set(engine_indices))
-        ray.get(rollout_manager.expand_engines.remote(sorted(engine_indices)))
+        ray.get(
+            engine_pool.expand_engines.remote(sorted(engine_indices)),
+            timeout=_remaining_op_budget_s(deadline, "_expand_workers(expand_engines)"),
+        )
         ray.get(
             service.sync_selected_workers.remote(
                 sync_id=None,
                 target_engine_indices=frozenset(engine_indices),
                 version=cached_step,
                 broadcast_local_ranks=broadcast_set,
-            )
+            ),
+            timeout=_remaining_op_budget_s(deadline, "_expand_workers(sync_selected_workers)"),
         )
-        ray.get(rollout_manager.activate_routing.remote(sorted(engine_indices)))
+        ray.get(
+            engine_pool.activate_routing.remote(sorted(engine_indices)),
+            timeout=_remaining_op_budget_s(deadline, "_expand_workers(activate_routing)"),
+        )
 
         # Phase 3 — Commit under lock.
-        with self._resize_sync_lock:
+        with self._resize_locked("_expand_workers(commit)", deadline=deadline):
             self._active_engine_indices |= set(engine_indices)
 
     def remove_resource_manager_node_pg(self) -> bool:
@@ -929,10 +1004,8 @@ class MilesCoordinator(Coordinator):
         # drop num_gpus to 0 in this mode because the node-PG is holding all
         # GPUs and an unpinned actor with num_gpus=0.01 would block forever
         # waiting for a free fractional slice.
-        import os as _os
-
         scheduling_strategy = None
-        skip_pg_pin = _os.environ.get("MILES_SKIP_NODE_PG_PIN") == "1"
+        skip_pg_pin = os.environ.get("MILES_SKIP_NODE_PG_PIN") == "1"
         if (
             self._resource_manager_node0_pg is not None
             and not skip_pg_pin

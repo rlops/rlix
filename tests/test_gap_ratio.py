@@ -278,6 +278,78 @@ def test_real_progress_overrides_pending_estimate(monkeypatch: pytest.MonkeyPatc
     assert {gpu_id for gpus in op.dp_rank_to_gpus_to_add.values() for gpu_id in gpus} == {0, 1}
 
 
+@pytest.mark.parametrize(
+    ("receiver_progress", "expected_gpus"),
+    [
+        pytest.param((0.0, 1.0), {3}, id="stale-completed-progress"),
+        pytest.param((1.0, 1.0), {3}, id="active-progress-is-not-double-counted"),
+    ],
+)
+def test_pending_request_with_reported_progress(
+    monkeypatch: pytest.MonkeyPatch, receiver_progress: tuple[float, float], expected_gpus: set[int]
+) -> None:
+    """A pending request gets the idle GPU even if the last rollout's completed progress is still stored.
+
+    State taken from a dual-pipeline run that deadlocked: the donor generates on GPUs 1 and 2,
+    GPU 3 is idle, and the receiver waits for its next rollout.
+    """
+    gap_ratio_mod, scheduler_types, protocol_types = _load_gap_ratio_modules(monkeypatch)
+    worker = gap_ratio_mod._GapRatioDPWorker
+    donor, receiver = "ft_aaaaaaaaaaaa", "ft_bbbbbbbbbbbb"
+    device_mappings = {donor: [0, 1, 2], receiver: [1, 2, 3]}
+    progress = {donor: (1.0, 1.0), receiver: receiver_progress}
+
+    plan = scheduler_types.ExecutionPlan()
+    gap_ratio_mod.plan_generation_gap_ratio(
+        plan,
+        active_dp_workers={
+            donor: [worker(pipeline_id=donor, dp_rank=rank, gpu_ids=[rank]) for rank in (1, 2)],
+            receiver: [],
+        },
+        inactive_dp_workers={
+            donor: [worker(pipeline_id=donor, dp_rank=0, gpu_ids=[0])],
+            receiver: [worker(pipeline_id=receiver, dp_rank=rank, gpu_ids=[rank + 1]) for rank in range(3)],
+        },
+        non_gen_reserved_gpus={0},
+        idle_gpus={3},
+        pipeline_registry={
+            pipeline_id: {
+                "cluster_configs": {
+                    "actor_infer": {
+                        "tp_size": 1,
+                        "is_generation": True,
+                        "device_mapping": mapping,
+                        "max_dp_workers": 3,
+                    }
+                },
+                "admitted": True,
+            }
+            for pipeline_id, mapping in device_mappings.items()
+        },
+        active_allocations={
+            f"{donor}_actor_infer": scheduler_types.ClusterAllocation(
+                cluster_id=f"{donor}_actor_infer",
+                gpu_ids=[1, 2],
+                priority=protocol_types.Priority.GENERATION,
+                active_dp_ranks={1, 2},
+                dp_rank_to_gpus={1: [1], 2: [2]},
+            )
+        },
+        rollout_open_pipelines={receiver: 1},
+        progress_totals_fn=lambda *, pipeline_id: progress[pipeline_id],
+    )
+
+    granted = {
+        gpu_id
+        for op in plan.sched_guided_allocation_ops
+        if op.cluster_id == f"{receiver}_actor_infer"
+        for gpus in op.dp_rank_to_gpus_to_add.values()
+        for gpu_id in gpus
+    }
+    assert granted == expected_gpus
+    assert plan.sched_guided_shrink_ops == []
+
+
 def test_two_pipelines_donor_shrink(monkeypatch: pytest.MonkeyPatch) -> None:
     """Over-provisioned pipeline donates GPUs to under-provisioned pipeline."""
     gap_ratio_mod, scheduler_types, protocol_types = _load_gap_ratio_modules(monkeypatch)

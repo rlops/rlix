@@ -4,7 +4,7 @@ Mirrors :class:`rlix.pipeline.model_update_service.ModelUpdateService` but
 drives the MILES F4 / F5+6 atomic-unit contract: a single
 ``cache_owner_actor.run_sync_session(plan)`` Ray RPC carries every
 per-bucket transport (cpu_serialize tmpfs + dynamic NCCL broadcast),
-followed by a finalize fan-out and a single ``manager.set_weight_version``
+followed by a finalize fan-out and a single ``engine_pool.set_weight_version``
 publish, all under one ``asyncio.wait_for`` timeout.
 
 Iter 18 lands the constructor + :class:`SyncSessionPlan` frozen dataclass +
@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+import time
 import uuid
 from typing import Any
 
@@ -161,8 +162,8 @@ class MilesModelUpdateService:
     - ``cache_owner_actor``: handle to the MILES ``MegatronTrainRayActor``
       that has been classified as the F18 cache_owner. Service drives
       the single composite ``run_sync_session`` RPC against this handle.
-    - ``rollout_manager``: handle to the MILES ``RolloutManager`` Ray
-      actor. Service calls only its read-only entry
+    - ``engine_pool``: handle to the MILES ``EnginePool`` Ray actor.
+      Service calls only its read-only entry
       :meth:`get_engine_handles` at sync entry, and the single write
       entry :meth:`set_weight_version` at sync exit.
 
@@ -176,15 +177,15 @@ class MilesModelUpdateService:
         *,
         pipeline_id: str,
         cache_owner_actor,
-        rollout_manager,
+        engine_pool,
         rollout_num_gpus_per_engine: int = 1,
     ):
         if not isinstance(pipeline_id, str) or not pipeline_id:
             raise ValueError("pipeline_id must be a non-empty str")
         if cache_owner_actor is None:
             raise ValueError("cache_owner_actor handle is required (F107 / X2 injection)")
-        if rollout_manager is None:
-            raise ValueError("rollout_manager handle is required")
+        if engine_pool is None:
+            raise ValueError("engine_pool handle is required")
         # C8 rank accounting input: NCCL group ranks are per-GPU, so each
         # broadcast engine occupies `rollout_num_gpus_per_engine`
         # consecutive ranks (its TP workers). Uniform per pipeline in
@@ -199,7 +200,7 @@ class MilesModelUpdateService:
         self._rollout_num_gpus_per_engine = per_engine
         self._pipeline_id = pipeline_id
         self._cache_owner_actor = cache_owner_actor
-        self._rollout_manager = rollout_manager
+        self._engine_pool = engine_pool
         # ROLL_SELECTIVE_MODEL_UPDATE_TIMEOUT_S env override (default
         # 150s mirrors the existing rlix.pipeline.model_update_service
         # default). Iter 20 enforces this as a single
@@ -227,7 +228,7 @@ class MilesModelUpdateService:
               NCCL broadcast, classified via the ``broadcast_local_ranks``
               kwarg below).
           (b) ``finalize_weight_update`` fan-out across receivers.
-          (c) ``manager.set_weight_version(version, engine_indices=target)``
+          (c) ``engine_pool.set_weight_version(version, engine_indices=target)``
               single publish per sync (F21).
 
         ``version == -1`` is the F40 base path: the cache_owner has already
@@ -241,8 +242,6 @@ class MilesModelUpdateService:
 
         Returns the published version (echoed for caller logging).
         """
-        import asyncio
-
         sync_id = sync_id or f"miles-sync-{uuid.uuid4().hex}"
         target = frozenset(int(i) for i in target_engine_indices)
         if not target:
@@ -262,13 +261,17 @@ class MilesModelUpdateService:
             )
         cpu_serialize_set = target - broadcast_set
 
-        # R06-F1 fix: track every Ray ObjectRef issued by this atomic
-        # unit so an asyncio.wait_for timeout (or any other cancellation)
-        # can fan out ray.cancel(force=True) on them. Without this, the
-        # local coroutine cancels but the Ray actor methods on
-        # cache_owner / rollout_manager keep running and continue to
-        # hold cache_owner._cache_lock — the next sync_selected_workers
-        # call would queue behind the still-executing prior method.
+        # R06-F1: track every Ray ObjectRef issued by this atomic unit so
+        # an asyncio.wait_for timeout (or any other cancellation) can fan
+        # out ray.cancel on them. Scope of what cancel can actually do
+        # (Ray actor-task semantics): QUEUED tasks are cancelled and never
+        # start; a task already EXECUTING on the sync cache_owner /
+        # engine_pool actors cannot be interrupted (Ray only sets a
+        # cooperative is_canceled() flag that miles does not poll), so a
+        # running run_sync_session keeps holding cache_owner._cache_lock
+        # until it finishes and the next sync queues behind it. Preventing
+        # the queued follow-up RPCs (finalize / set_weight_version /
+        # try_put) from firing after a timeout is the effective win here.
         inflight_refs: list = []
         # Carries the (addr, port) claim out of the atomic unit so the
         # cancellation handlers below can still release it.
@@ -330,7 +333,14 @@ class MilesModelUpdateService:
         )
         for ref in inflight_refs:
             try:
-                ray.cancel(ref, force=True)
+                # force=False is the ONLY mode Ray allows for actor tasks —
+                # force=True raises ValueError before cancelling anything
+                # (docs: "Only force=False is allowed for an Actor Task"),
+                # which made this whole fan-out a silent no-op. force=False
+                # cancels queued tasks; executing tasks on sync actors run
+                # to completion (see the R06-F1 note in
+                # sync_selected_workers).
+                ray.cancel(ref, force=False)
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "ray.cancel failed pipeline_id=%s reason=%s exc=%r",
@@ -355,13 +365,13 @@ class MilesModelUpdateService:
         # Each .remote() is captured into inflight_refs BEFORE we await
         # so the outer cancellation handler can fire ray.cancel(force=True)
         # on every dispatched ref (R06-F1).
-        # (1) Read-only entry: fetch per-engine handles from manager.
-        handles_ref = self._rollout_manager.get_engine_handles.remote(sorted(target))
+        # (1) Read-only entry: fetch per-engine handles from the engine pool.
+        handles_ref = self._engine_pool.get_engine_handles.remote(sorted(target))
         inflight_refs.append(handles_ref)
         handles: dict[int, Any] = await _ray_get(handles_ref)
         if set(handles.keys()) != set(target):
             raise RuntimeError(
-                f"manager returned handles {sorted(handles.keys())}; "
+                f"engine pool returned handles {sorted(handles.keys())}; "
                 f"requested {sorted(target)} (lossy snapshot)"
             )
 
@@ -383,7 +393,7 @@ class MilesModelUpdateService:
         sync_ref = self._cache_owner_actor.run_sync_session.remote(plan)
         inflight_refs.append(sync_ref)
         try:
-            await _ray_get(sync_ref)
+            actual_version = await _ray_get(sync_ref)
         except asyncio.CancelledError:
             # Service session deadline fired while the sender ref was
             # UNRESOLVED (wedged sender). Do NOT dispatch a claim delete
@@ -416,22 +426,70 @@ class MilesModelUpdateService:
                     inflight_refs=inflight_refs,
                 )
                 port_claim_holder.clear()
+        if actual_version is not None and int(actual_version) != int(version):
+            # The cache owner served a newer step than requested (single-
+            # ready-slot supersession, see run_sync_session). Publish the
+            # version that was ACTUALLY synced, not the stale request.
+            logger.warning(
+                "[MilesModelUpdateService] sync_id=%s requested version=%s but "
+                "cache served version=%s — publishing the served version",
+                sync_id, version, actual_version,
+            )
+            version = int(actual_version)
 
         # (4) Finalize fan-out. F21: per-bucket payload had no version;
         #     finalize_weight_update on every receiver flushes pending
         #     work so update_weight_version below is observed at the
         #     next prefill.
-        # (4.pre, rlix-mode safety) pause each engine's scheduler before
+        # (4.pre, rlix-mode safety) quiesce each engine before
         # finalize_weight_update. ``finalize_weight_update`` invokes
-        # SGLang's ``/flush_cache`` which loops up to 60 s waiting for
-        # the request queue to drain. With a fully-async rollout
-        # function, the rollout-data return does not synchronously
-        # quiesce the engine — pending decode batches keep the queue
-        # non-empty and flush_cache times out. ``pause_generation``
-        # retracts the in-flight batch and reaches a quiescent state
-        # so the subsequent flush_cache returns 200 immediately.
+        # SGLang's ``/flush_cache``, which refuses (400) while ANY request
+        # is queued or running. ``pause_generation(mode="retract")`` alone
+        # is NOT enough: retract parks the fully-async rollout's in-flight
+        # straggler back INTO the queue, and a paused scheduler never
+        # drains it — flush_cache then 400s until its 60-attempt timeout
+        # and raises, killing the sync (observed 2026-07-09 on the
+        # fork-baseline image, single-pipeline smoke, rollout_id=0).
+        #
+        # Sequence (mirrors the shrink path, rollout.py:977-1023):
+        #   abort_all_requests  -> queue+running cleared; aborted samples
+        #                          come back Status.ABORTED and the rollout
+        #                          layer recycles them through the data
+        #                          buffer for a fresh dispatch (they are
+        #                          NOT counted toward the batch target, so
+        #                          no sample-accounting hang)
+        #   is_idle poll        -> abort is processed asynchronously by the
+        #                          scheduler; wait for it to actually drain
+        #   pause_generation    -> stop new batch dispatch so flush_cache
+        #                          meets an idle, quiescent engine
+        try:
+            abort_refs = [h.abort_all_requests.remote() for h in handles.values()]
+            inflight_refs.extend(abort_refs)
+            await _ray_get(abort_refs)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "[MilesModelUpdateService] abort_all_requests pre-finalize failed: %r", exc
+            )
+        idle_deadline = time.time() + 10.0
+        while time.time() < idle_deadline:
+            try:
+                verdicts = await _ray_get([h.is_idle.remote() for h in handles.values()])
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "[MilesModelUpdateService] is_idle poll pre-finalize failed: %r", exc
+                )
+                break
+            if all(verdicts):
+                break
+            await asyncio.sleep(0.2)
+        else:
+            logger.warning(
+                "[MilesModelUpdateService] engines not idle 10s after abort; "
+                "finalize may hit flush_cache timeouts"
+            )
         try:
             pause_refs = [h.pause_generation.remote(mode="retract") for h in handles.values()]
+            inflight_refs.extend(pause_refs)
             await _ray_get(pause_refs)
         except Exception as exc:  # noqa: BLE001
             logger.warning(
@@ -445,6 +503,7 @@ class MilesModelUpdateService:
             # (4.post) resume the engines so subsequent generate calls work.
             try:
                 cont_refs = [h.continue_generation.remote() for h in handles.values()]
+                inflight_refs.extend(cont_refs)
                 await _ray_get(cont_refs)
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
@@ -453,7 +512,7 @@ class MilesModelUpdateService:
 
         # (5) Single version publish (F21). Pipeline / coordinator MUST
         #     NOT call this directly — only the service does.
-        publish_ref = self._rollout_manager.set_weight_version.remote(
+        publish_ref = self._engine_pool.set_weight_version.remote(
             int(version), engine_indices=sorted(target)
         )
         inflight_refs.append(publish_ref)
@@ -685,14 +744,8 @@ async def _ray_get(refs):
     just delegate.
     """
     if isinstance(refs, list):
-        return await asyncio.gather(*[_await_ref(r) for r in refs])
-    return await _await_ref(refs)
-
-
-async def _await_ref(ref):
-    import asyncio  # noqa: F401  -- module-level import handled below
-
-    return await ref
+        return await asyncio.gather(*refs)
+    return await refs
 
 
 __all__ = ["SyncSessionPlan", "MilesModelUpdateService"]

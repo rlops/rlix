@@ -1479,7 +1479,11 @@ class SchedulerImpl:
             return
         try:
             await asyncio.wait_for(asyncio.gather(*tasks), timeout=_RESIZE_EXEC_TIMEOUT_S)
-        except asyncio.TimeoutError:
+        except asyncio.TimeoutError as e:
+            # Ray's GetTimeoutError is a TimeoutError too: a coordinator that ran out
+            # of its own budget lands here as well. Keep its error, it shows the step.
+            if isinstance(e, ray.exceptions.RayError):
+                raise
             raise RuntimeError(
                 f"resize_infer {phase} RPC fan-out timed out after {_RESIZE_EXEC_TIMEOUT_S}s; "
                 f"a coordinator is likely wedged. Set RLIX_RESIZE_RPC_TIMEOUT_S to adjust "

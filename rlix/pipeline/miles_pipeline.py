@@ -88,6 +88,9 @@ class MilesPipeline:
         self._coordinator_handle = None
         self._train_group = None
         self._rollout_manager = None
+        # Resizes the engines. Separate from the rollout manager, which cannot
+        # answer calls while it is running a rollout.
+        self._engine_pool = None
         self._cache_owner_actor = None
         self._scheduler = None  # central rlix scheduler handle
         self._initialized: bool = False
@@ -357,7 +360,8 @@ class MilesPipeline:
         logger.info("[MilesPipeline] phaseB step3: RolloutManager.remote done")
 
         logger.info("[MilesPipeline] phaseB step4: get_engine_count start")
-        engine_count = int(ray.get(self._rollout_manager.get_engine_count.remote()))
+        self._engine_pool = ray.get(self._rollout_manager.get_engine_pool.remote())
+        engine_count = int(ray.get(self._engine_pool.get_engine_count.remote()))
         logger.info("[MilesPipeline] phaseB step4: get_engine_count done count=%d", engine_count)
         self._declared_engine_count = engine_count
 
@@ -381,7 +385,7 @@ class MilesPipeline:
                 full_engine_indices,
             )
             ray.get(
-                self._rollout_manager.finish_init_offload.remote(
+                self._engine_pool.finish_init_offload.remote(
                     full_engine_indices
                 )
             )
@@ -421,7 +425,7 @@ class MilesPipeline:
         ray.get(
             self._coordinator_handle.register_model_update_resources.remote(
                 cache_owner_actor=self._cache_owner_actor,
-                rollout_manager=self._rollout_manager,
+                engine_pool=self._engine_pool,
             )
         )
         logger.info("[MilesPipeline] phaseB step5: register_model_update_resources done")
@@ -535,7 +539,7 @@ class MilesPipeline:
     # ------------------------------------------------------------------
 
     def _wait_for_overlap_engines_offloaded(self, allocated_train_gpus, *, timeout_s: float = 60.0) -> None:
-        """After scheduler grants actor_train, poll the rollout manager
+        """After scheduler grants actor_train, poll the engine pool
         until the engines on overlap GPUs have transitioned to ``offloaded``.
 
         After the rollout engines report ``offloaded`` / ``shell``, this
@@ -546,8 +550,8 @@ class MilesPipeline:
         per-process/server_info diagnostics during ``shrink_engines`` for
         attribution.
         """
-        rollout_manager = getattr(self, "_rollout_manager", None)
-        if rollout_manager is None:
+        engine_pool = getattr(self, "_engine_pool", None)
+        if engine_pool is None:
             return
         overlap_engine_indices, overlap_gpu_ids = self._resolve_overlap_infer_engines(
             allocated_train_gpus
@@ -561,7 +565,7 @@ class MilesPipeline:
         while time.time() < deadline:
             try:
                 states = ray.get(
-                    rollout_manager.get_engine_states.remote(overlap_engine_indices)
+                    engine_pool.get_engine_states.remote(overlap_engine_indices)
                 )
             except Exception as exc:  # noqa: BLE001
                 raise RuntimeError(
@@ -715,19 +719,17 @@ class MilesPipeline:
     def shutdown_hard(self) -> None:
         # Order: kill SGLang server trees first (CUDA context), then train
         # actors, then release per-cluster_id ledger.
-        if self._rollout_manager is not None:
+        if self._engine_pool is not None:
             try:
-                # R11-F3: bound the outer ray.get so a wedged manager
-                # cannot block ledger release. Inner per-engine
-                # shutdown.remote already has its own 10s timeout
-                # (rollout.py:1013); 30s here is the worst-case bound
-                # for N parallel engine shutdowns plus monitor stop.
-                ray.get(
-                    self._rollout_manager.shutdown_hard.remote(),
-                    timeout=30.0,
-                )
+                # R11-F3: bound the outer ray.get so a wedged pool cannot
+                # block ledger release. Each engine shutdown already has its
+                # own 10s timeout.
+                ray.get(self._engine_pool.shutdown_hard.remote(), timeout=30.0)
             except Exception as exc:  # noqa: BLE001
-                logger.warning("shutdown_hard: rollout_manager failed: %r", exc)
+                logger.warning("shutdown_hard: engine_pool failed: %r", exc)
+            self._engine_pool = None
+
+        if self._rollout_manager is not None:
             try:
                 ray.kill(self._rollout_manager, no_restart=True)
             except Exception as exc:  # noqa: BLE001

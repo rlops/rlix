@@ -113,7 +113,7 @@ def test_resize_op_budget_caps_lock_wait_below_lock_timeout(
     module, coordinator = _make_coordinator(monkeypatch)
     monkeypatch.setattr(module, "_RESIZE_OP_TIMEOUT_S", 0.05)
     monkeypatch.setattr(module, "_RESIZE_LOCK_TIMEOUT_S", 300.0)
-    coordinator._model_update_resources["rollout_manager"] = object()
+    coordinator._model_update_resources["engine_pool"] = object()
 
     assert coordinator._resize_sync_lock.acquire()
     try:
@@ -136,7 +136,7 @@ def test_resize_rpc_timeout_draws_down_from_shared_deadline(
         return ref
 
     monkeypatch.setattr(module.ray, "get", _recording_get)
-    coordinator._model_update_resources["rollout_manager"] = types.SimpleNamespace(
+    coordinator._model_update_resources["engine_pool"] = types.SimpleNamespace(
         shrink_engines=types.SimpleNamespace(remote=lambda *args, **kwargs: [0])
     )
 
@@ -162,7 +162,7 @@ def test_resize_rpc_timeout_disabled_when_budget_disabled(
         return ref
 
     monkeypatch.setattr(module.ray, "get", _recording_get)
-    coordinator._model_update_resources["rollout_manager"] = types.SimpleNamespace(
+    coordinator._model_update_resources["engine_pool"] = types.SimpleNamespace(
         shrink_engines=types.SimpleNamespace(remote=lambda *args, **kwargs: [0])
     )
 
@@ -194,7 +194,7 @@ def _make_coordinator_with_blocking_rpcs(monkeypatch: pytest.MonkeyPatch):
     module, coordinator = _make_coordinator(monkeypatch)
     shrink, sync = _BlockingRpc([0]), _BlockingRpc(7)
     monkeypatch.setattr(module.ray, "get", lambda ref, timeout=None: ref.wait())
-    coordinator._model_update_resources["rollout_manager"] = types.SimpleNamespace(shrink_engines=shrink)
+    coordinator._model_update_resources["engine_pool"] = types.SimpleNamespace(shrink_engines=shrink)
     coordinator._model_update_service = types.SimpleNamespace(sync_selected_workers=sync)
     monkeypatch.setattr(coordinator, "_ensure_model_update_service", lambda: coordinator._model_update_service)
     coordinator._active_engine_indices = {0, 1}

@@ -75,7 +75,7 @@ def test_cancel_inflight_uses_force_false_and_cancels_every_ref(
     service = module.MilesModelUpdateService(
         pipeline_id="miles_test",
         cache_owner_actor=object(),
-        rollout_manager=object(),
+        engine_pool=object(),
     )
 
     refs = ["ref_a", "ref_b", "ref_c"]

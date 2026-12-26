@@ -11,12 +11,16 @@ Covers the resize hardening:
      deadline, so the whole shrink/expand chain — not each hop — is bounded
      and stays below the scheduler-side ``RLIX_RESIZE_RPC_TIMEOUT_S``
      backstop (300s).
+  4. A shrink and an active-set weight sync never overlap: a sync that
+     targets an engine whose memory is being released writes into freed
+     GPU memory and segfaults SGLang.
 """
 
 from __future__ import annotations
 
 import importlib
 import sys
+import threading
 import types
 from pathlib import Path
 
@@ -165,3 +169,73 @@ def test_resize_rpc_timeout_disabled_when_budget_disabled(
     coordinator._shrink_workers({0})
 
     assert recorded_timeouts == [None]
+
+
+class _BlockingRpc:
+    """Remote-method stand-in whose ``ray.get`` blocks until the test releases it."""
+
+    def __init__(self, result) -> None:
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self.kwargs: dict = {}
+        self._result = result
+
+    def remote(self, *args, **kwargs):
+        self.kwargs = kwargs
+        self.started.set()
+        return self
+
+    def wait(self):
+        assert self.release.wait(timeout=5.0)
+        return self._result
+
+
+def _make_coordinator_with_blocking_rpcs(monkeypatch: pytest.MonkeyPatch):
+    module, coordinator = _make_coordinator(monkeypatch)
+    shrink, sync = _BlockingRpc([0]), _BlockingRpc(7)
+    monkeypatch.setattr(module.ray, "get", lambda ref, timeout=None: ref.wait())
+    coordinator._model_update_resources["rollout_manager"] = types.SimpleNamespace(shrink_engines=shrink)
+    coordinator._model_update_service = types.SimpleNamespace(sync_selected_workers=sync)
+    monkeypatch.setattr(coordinator, "_ensure_model_update_service", lambda: coordinator._model_update_service)
+    coordinator._active_engine_indices = {0, 1}
+    return coordinator, shrink, sync
+
+
+def _start(target, *args) -> threading.Thread:
+    thread = threading.Thread(target=target, args=args, daemon=True)
+    thread.start()
+    return thread
+
+
+def test_sync_waits_for_shrink_and_skips_the_released_engine(monkeypatch: pytest.MonkeyPatch) -> None:
+    coordinator, shrink, sync = _make_coordinator_with_blocking_rpcs(monkeypatch)
+    sync.release.set()
+
+    shrink_thread = _start(coordinator._shrink_workers, {0})
+    assert shrink.started.wait(timeout=5.0)
+    sync_thread = _start(coordinator.sync_base_weights_to_active, 7)
+    assert not sync.started.wait(timeout=0.2), "sync started while engine memory was being released"
+
+    shrink.release.set()
+    shrink_thread.join(timeout=5.0)
+    sync_thread.join(timeout=5.0)
+    assert not sync_thread.is_alive()
+    assert sync.kwargs["target_engine_indices"] == frozenset({1})
+
+
+def test_shrink_waits_for_inflight_sync(monkeypatch: pytest.MonkeyPatch) -> None:
+    coordinator, shrink, sync = _make_coordinator_with_blocking_rpcs(monkeypatch)
+    shrink.release.set()
+
+    sync_thread = _start(coordinator.sync_base_weights_to_active, 7)
+    assert sync.started.wait(timeout=5.0)
+    shrink_thread = _start(coordinator._shrink_workers, {0})
+    assert not shrink.started.wait(timeout=0.2), "engine memory released while weights were being written"
+    # Readers of the active set must not queue behind the weight transport.
+    assert coordinator.get_active_engines() == frozenset({0, 1})
+
+    sync.release.set()
+    sync_thread.join(timeout=5.0)
+    shrink_thread.join(timeout=5.0)
+    assert not shrink_thread.is_alive()
+    assert coordinator.get_active_engines() == frozenset({1})

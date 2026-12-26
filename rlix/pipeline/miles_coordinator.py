@@ -180,6 +180,12 @@ class MilesCoordinator(Coordinator):
         # resize_infer + _expand_workers / _shrink_workers atomic
         # mutation of _active_engine_indices and _cache_ready_step.
         self._resize_sync_lock = threading.Lock()
+        # Serializes shrink against the active-set weight sync. Both run their
+        # RPCs outside _resize_sync_lock (R10-F1), and shrink releases engine
+        # memory before it updates _active_engine_indices, so without this a
+        # sync can still target the engine and write into freed GPU memory.
+        # Always taken before _resize_sync_lock.
+        self._engine_memory_lock = threading.Lock()
         # Progress aggregation lock — distinct from resize, separate
         # state.
         self._progress_lock = threading.Lock()
@@ -320,9 +326,15 @@ class MilesCoordinator(Coordinator):
     # F19 active-set bootstrap + resource registration (iter 22)
     # ------------------------------------------------------------------
 
+    def _resize_locked(
+        self, op: str, *, deadline: Optional[float] = None
+    ) -> contextlib.AbstractContextManager[None]:
+        """Acquire ``_resize_sync_lock`` with a bounded timeout (F20)."""
+        return self._locked("_resize_sync_lock", op, deadline=deadline)
+
     @contextlib.contextmanager
-    def _resize_locked(self, op: str, *, deadline: Optional[float] = None) -> Iterator[None]:
-        """Acquire ``_resize_sync_lock`` with a bounded timeout (F20).
+    def _locked(self, lock_name: str, op: str, *, deadline: Optional[float] = None) -> Iterator[None]:
+        """Acquire the coordinator lock ``lock_name`` with a bounded timeout.
 
         Mirrors PipelineCoordinator's ``_RESIZE_LOCK_TIMEOUT_S`` discipline:
         a wedged holder (e.g. a stuck resize RPC on another thread) surfaces
@@ -334,10 +346,11 @@ class MilesCoordinator(Coordinator):
         if deadline is not None:
             remaining = _remaining_op_budget_s(deadline, op)
             timeout_s = remaining if timeout_s is None else min(timeout_s, remaining)
-        acquired = self._resize_sync_lock.acquire(timeout=timeout_s if timeout_s is not None else -1)
+        lock: threading.Lock = getattr(self, lock_name)
+        acquired = lock.acquire(timeout=timeout_s if timeout_s is not None else -1)
         if not acquired:
             raise RuntimeError(
-                f"{op} timed out waiting for _resize_sync_lock after "
+                f"{op} timed out waiting for {lock_name} after "
                 f"{timeout_s}s (pipeline_id={self._pipeline_id!r}); "
                 f"set RLIX_RESIZE_LOCK_TIMEOUT_S / MILES_RESIZE_RPC_TIMEOUT_S "
                 f"to adjust (<=0 disables)"
@@ -345,7 +358,7 @@ class MilesCoordinator(Coordinator):
         try:
             yield
         finally:
-            self._resize_sync_lock.release()
+            lock.release()
 
     def bootstrap_active_engines(self, engine_indices: Set[int]) -> None:
         """F19 / scope X3: legitimate first call may pass an empty set.
@@ -442,29 +455,30 @@ class MilesCoordinator(Coordinator):
         view. F40-compatible: ``step == -1`` is the init bootstrap
         path (cache_owner has built base buckets at init Step 4).
         """
-        with self._resize_locked("sync_base_weights_to_active"):
-            self._cache_ready_step = int(step)
-            target = frozenset(self._active_engine_indices)
-            if not target:
-                # No active engines — only state advance, no sync.
-                return int(step)
-            service = self._ensure_model_update_service()
-        # Run the sync OUTSIDE the resize lock so concurrent
-        # report_progress_from_scheduler / clear_progress_stream
-        # callers do not block on weight transport.
-        try:
-            return int(
-                ray.get(
-                    service.sync_selected_workers.remote(
-                        sync_id=None,
-                        target_engine_indices=target,
-                        version=int(step),
+        with self._locked("_engine_memory_lock", "sync_base_weights_to_active"):
+            with self._resize_locked("sync_base_weights_to_active"):
+                self._cache_ready_step = int(step)
+                target = frozenset(self._active_engine_indices)
+                if not target:
+                    # No active engines — only state advance, no sync.
+                    return int(step)
+                service = self._ensure_model_update_service()
+            # Run the sync OUTSIDE the resize lock so concurrent
+            # report_progress_from_scheduler / clear_progress_stream
+            # callers do not block on weight transport.
+            try:
+                return int(
+                    ray.get(
+                        service.sync_selected_workers.remote(
+                            sync_id=None,
+                            target_engine_indices=target,
+                            version=int(step),
+                        )
                     )
                 )
-            )
-        except Exception as exc:
-            logger.error("sync_base_weights_to_active failed: %r", exc)
-            raise
+            except Exception as exc:
+                logger.error("sync_base_weights_to_active failed: %r", exc)
+                raise
 
     # ------------------------------------------------------------------
     # F22 / F37 / F40 resize_infer + _expand_workers (iter 23)
@@ -519,24 +533,25 @@ class MilesCoordinator(Coordinator):
         residual_threshold_gb = parse_env_positive_float(
             "MILES_MAX_RESIDUAL_GPU_MEM_GB", 13.0
         )
-        shrunk = ray.get(
-            rollout_manager.shrink_engines.remote(
-                sorted(engine_indices),
-                post_sleep_vram_threshold_gb=residual_threshold_gb,
-            ),
-            timeout=_remaining_op_budget_s(deadline, "_shrink_workers(shrink_engines)"),
-        )
-        logger.info(
-            "[MilesCoordinator] shrink_engines complete pipeline_id=%s "
-            "engine_indices=%s whole_gpu_residual_threshold=%.1f GB "
-            "(whole-GPU hard gate runs in MilesPipeline; Miles shrink logs SGLang diagnostics)",
-            self._pipeline_id,
-            sorted(shrunk),
-            residual_threshold_gb,
-        )
-        # Commit under lock.
-        with self._resize_locked("_shrink_workers(commit)", deadline=deadline):
-            self._active_engine_indices -= engine_indices
+        with self._locked("_engine_memory_lock", "_shrink_workers(shrink_engines)", deadline=deadline):
+            shrunk = ray.get(
+                rollout_manager.shrink_engines.remote(
+                    sorted(engine_indices),
+                    post_sleep_vram_threshold_gb=residual_threshold_gb,
+                ),
+                timeout=_remaining_op_budget_s(deadline, "_shrink_workers(shrink_engines)"),
+            )
+            logger.info(
+                "[MilesCoordinator] shrink_engines complete pipeline_id=%s "
+                "engine_indices=%s whole_gpu_residual_threshold=%.1f GB "
+                "(whole-GPU hard gate runs in MilesPipeline; Miles shrink logs SGLang diagnostics)",
+                self._pipeline_id,
+                sorted(shrunk),
+                residual_threshold_gb,
+            )
+            # Commit under lock.
+            with self._resize_locked("_shrink_workers(commit)", deadline=deadline):
+                self._active_engine_indices -= engine_indices
 
     def _expand_workers(self, engine_indices: Set[int]) -> None:
         deadline = _resize_op_deadline()

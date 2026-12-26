@@ -17,6 +17,7 @@ import unittest
 from unittest import mock
 
 from rlix.pipeline.miles_coordinator import (
+    MilesCoordinator,
     _ASSERT_MIXED_ENV,
     _TRANSPORT_MODE_ENV,
     _assert_mixed_transport_startup,
@@ -170,6 +171,18 @@ class TestC9MixedStartupAssertion(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "requires"):
                 _assert_mixed_transport_startup(
                     mode="cpu_serialize", pipeline_id="p", **self.P1
+                )
+
+    def test_strict_broadcast_with_a_colocate_engine_fails_at_registration(self):
+        coordinator = MilesCoordinator.__new__(MilesCoordinator)
+        coordinator._pipeline_id = "p"
+        with mock.patch.dict("os.environ", {"RLIX_MILES_UPDATE_TRANSPORT": "broadcast"}):
+            with self.assertRaisesRegex(RuntimeError, "cannot serve colocate engines"):
+                coordinator.register_model_update_resources(
+                    cache_owner_actor=object(),
+                    engine_pool=mock.MagicMock(),
+                    train_gpu_ids=[0],
+                    infer_gpu_ids=[0, 1, 2],
                 )
 
 

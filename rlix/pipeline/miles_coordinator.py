@@ -586,6 +586,16 @@ class MilesCoordinator(Coordinator):
             infer_gpu_ids=list(infer_gpu_ids) if infer_gpu_ids is not None else None,
             per_engine=per_engine,
         )
+        if mode == "broadcast":
+            # Check every engine now. Otherwise one that shares a training GPU
+            # only fails at its first sync, which can be in the middle of a run.
+            _classify_broadcast_engines(
+                target_engine_indices=set(range(len(infer_gpu_ids or []) // per_engine)),
+                mode=mode,
+                train_gpu_ids=train_gpu_ids,
+                infer_gpu_ids=infer_gpu_ids,
+                per_engine=per_engine,
+            )
         # Capability probe: the sync-under-load bracket depends on two
         # EnginePool calls (miles/ray/engine_pool.py). On a version-skewed
         # deployment (new rlix + old miles) a missing method would only

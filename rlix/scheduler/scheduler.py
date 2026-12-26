@@ -16,13 +16,13 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import ray
 
 from rlix.protocol.types import (
-    COORDINATOR_ACTOR_NAME_PREFIX,
     GENERATION_CLUSTER_NAME,
     ORCHESTRATOR_ACTOR_NAME,
     REWARD_CLUSTER_NAME,
     RLIX_NAMESPACE,
     Priority,
     ProgressReport,
+    get_coordinator_actor_name,
     get_pipeline_namespace,
 )
 from rlix.protocol.validation import validate_pipeline_id
@@ -43,12 +43,22 @@ from rlix.scheduler.types import (
     validate_cluster_id,
 )
 from rlix.scheduler.validation import ValidationInputs, validate_execution_plan
+from rlix.utils.env import parse_env_timeout_s
 from rlix.utils.ray import get_actor_or_raise
 
 logger = logging.getLogger(__name__)
 
 _TOPOLOGY_READY_TIMEOUT_S: float = float(os.environ.get("RLIX_TOPOLOGY_READY_TIMEOUT_S", "120"))
 _FAIL_FAST_SHUTDOWN_TIMEOUT_S: float = float(os.environ.get("RLIX_FAIL_FAST_SHUTDOWN_TIMEOUT_S", "5"))
+# Bound for the per-cycle resize_infer RPC fan-out in _execute_resize_calls.
+# Ordering invariant: this backstop MUST stay above the coordinator-side
+# per-op budget (MILES_RESIZE_RPC_TIMEOUT_S, default 180s in
+# rlix/pipeline/miles_coordinator.py — a shared deadline covering the whole
+# lock+RPC chain of one shrink/expand), so a slow resize fails as a bounded
+# per-pipeline error before this timeout routes through scheduling_cycle's
+# fail-fast path and shuts down the orchestrator.
+# <=0 in the env disables the bound (parse_env_timeout_s returns None).
+_RESIZE_EXEC_TIMEOUT_S: Optional[float] = parse_env_timeout_s("RLIX_RESIZE_RPC_TIMEOUT_S", 300.0)
 
 # Progress reporting: sentinel stream key for full-finetune pipelines (no adapter_id).
 # LoRA pipelines use adapter_id as stream key; full-finetune uses this reserved sentinel.
@@ -288,6 +298,7 @@ class SchedulerImpl:
             # ============================================================
             self._state.pipeline_registry.pop(pipeline_id, None)
             self._state.latest_progress_by_pipeline.pop(pipeline_id, None)
+            self._clear_rollout_intent_locked(pipeline_id)
             self._coordinator_handle_cache.pop(pipeline_id, None)
 
             # Remove allocations
@@ -578,7 +589,37 @@ class SchedulerImpl:
         validate_pipeline_id(pipeline_id)
         async with self._lock:
             self._state.latest_progress_by_pipeline.pop(pipeline_id, None)
+            self._clear_rollout_intent_locked(pipeline_id)
             self._wakeup_event.set()
+
+    def _clear_rollout_intent_locked(self, pipeline_id: str) -> None:
+        self._state.rollout_open_pipelines.pop(pipeline_id, None)
+
+    def _warn_gen_request_without_demand_locked(
+        self, *, cluster_id: str, pipeline_id: str, step_target_estimate: Optional[int]
+    ) -> None:
+        """Warn when a GENERATION request carries no usable demand signal.
+
+        The gap-ratio planner skips pipelines whose registry entry has no
+        positive ``step_target_estimate`` AND no stored progress (see the
+        bootstrap-estimate branch in ``planner.plan_generation_gap_ratio``).
+        Such a request is never signaled and the caller blocks indefinitely.
+        Warn-only: progress may still arrive later on some backends, so
+        rejecting outright could break legitimate request-then-report flows.
+        """
+        if step_target_estimate is not None and int(step_target_estimate) > 0:
+            return
+        _, step_target = self._pipeline_progress_totals_locked(pipeline_id=pipeline_id)
+        if step_target > 0.0:
+            return
+        logger.warning(
+            "request_gpus(GENERATION) for cluster_id=%r has no step_target_estimate "
+            "(got %r) and no stored progress; the gap-ratio planner will skip this "
+            "pipeline and the request may block indefinitely until progress or a "
+            "positive estimate arrives",
+            cluster_id,
+            step_target_estimate,
+        )
 
     async def request_gpus(
         self,
@@ -629,6 +670,11 @@ class SchedulerImpl:
                 lora_name=lora_name,  # GPU Tracing: pass lora_name to pending request
             )
             self._state.pending_bucket(priority).append(pending)
+            if priority == Priority.GENERATION:
+                self._state.rollout_open_pipelines[pipeline_id] = step_target_estimate
+                self._warn_gen_request_without_demand_locked(
+                    cluster_id=cluster_id, pipeline_id=pipeline_id, step_target_estimate=step_target_estimate
+                )
             # Queue Tracing: Track enqueue AFTER append (depth is correct)
             self._tracer.trace_queue_enqueue(
                 cluster_id, priority, lora_name, bucket_depth=len(self._state.pending_bucket(priority))
@@ -656,6 +702,9 @@ class SchedulerImpl:
             self._tracer.trace_active_gpus_update(num_gpus=self._num_gpus, idle_gpu_count=len(self._state.idle_gpus))
             # GPU Tracing: Instant marker for release
             self._tracer.trace_release_marker(cluster_id, alloc.gpu_ids)
+            if is_generation_cluster(cluster_id):
+                released_pipeline_id, _ = parse_cluster_id(cluster_id)
+                self._clear_rollout_intent_locked(released_pipeline_id)
             self._wakeup_event.set()
 
     async def notify_release_then_request_gpus(
@@ -708,6 +757,9 @@ class SchedulerImpl:
             self._tracer.trace_active_gpus_update(num_gpus=self._num_gpus, idle_gpu_count=len(self._state.idle_gpus))
             # GPU Tracing: Instant marker for release
             self._tracer.trace_release_marker(release_cluster_id, alloc.gpu_ids)
+            if is_generation_cluster(release_cluster_id):
+                released_pipeline_id, _ = parse_cluster_id(release_cluster_id)
+                self._clear_rollout_intent_locked(released_pipeline_id)
             if self._has_any_pending_request_locked(cluster_id=request_cluster_id):
                 raise RuntimeError(f"Duplicate pending request for cluster_id={request_cluster_id!r} is not supported")
             self._request_seq += 1
@@ -721,6 +773,14 @@ class SchedulerImpl:
                 lora_name=request_lora_name,  # GPU Tracing: pass lora_name to pending request
             )
             self._state.pending_bucket(request_priority).append(pending)
+            if request_priority == Priority.GENERATION:
+                pipeline_id_gen, _ = parse_cluster_id(request_cluster_id)
+                self._state.rollout_open_pipelines[pipeline_id_gen] = request_step_target_estimate
+                self._warn_gen_request_without_demand_locked(
+                    cluster_id=request_cluster_id,
+                    pipeline_id=pipeline_id_gen,
+                    step_target_estimate=request_step_target_estimate,
+                )
             # Queue Tracing: Track enqueue AFTER append (depth is correct)
             self._tracer.trace_queue_enqueue(
                 request_cluster_id,
@@ -758,6 +818,7 @@ class SchedulerImpl:
             req.error = error
             req.event.set()
         self._state.pending_planned_release_requests.clear()
+        self._state.rollout_open_pipelines.clear()
 
     async def _central_scheduling_loop(self) -> None:
         """Async event loop that drives scheduling cycles.
@@ -877,11 +938,11 @@ class SchedulerImpl:
                 continue
 
             pipeline_id, cluster_name = parse_cluster_id(cluster_id)
-            if cluster_name != "actor_infer":
+            if cluster_name != GENERATION_CLUSTER_NAME:
                 continue
 
             infer_cfg = (
-                self._state.pipeline_registry.get(pipeline_id, {}).get("cluster_configs", {}).get("actor_infer")
+                self._state.pipeline_registry.get(pipeline_id, {}).get("cluster_configs", {}).get(GENERATION_CLUSTER_NAME)
             )
             if infer_cfg is None:
                 continue
@@ -973,7 +1034,7 @@ class SchedulerImpl:
                         bundle = alloc.dp_rank_to_gpus.get(dp_rank)
                         if bundle is None:
                             pipeline_id, _ = parse_cluster_id(cluster_id)
-                            infer_cfg = self._state.pipeline_registry[pipeline_id]["cluster_configs"]["actor_infer"]
+                            infer_cfg = self._state.pipeline_registry[pipeline_id]["cluster_configs"][GENERATION_CLUSTER_NAME]
                             tp_size = int(infer_cfg.get("tp_size", 1))
                             device_mapping = list(infer_cfg.get("device_mapping") or [])
                             start = dp_rank * tp_size
@@ -1037,7 +1098,7 @@ class SchedulerImpl:
                                     continue
                                 tp_size = int(
                                     self._state.pipeline_registry[parse_cluster_id(donor_cid)[0]]["cluster_configs"][
-                                        "actor_infer"
+                                        GENERATION_CLUSTER_NAME
                                     ]["tp_size"]
                                 )
                                 active_ranks = sorted(donor_alloc.active_dp_ranks)
@@ -1116,7 +1177,7 @@ class SchedulerImpl:
                 for pending in pending_gen:
                     cluster_id = pending.request.cluster_id
                     pipeline_id, cluster_name = parse_cluster_id(cluster_id)
-                    if cluster_name != "actor_infer":
+                    if cluster_name != GENERATION_CLUSTER_NAME:
                         continue
                     # Signal when any dp worker is active (partial allocation is valid).
                     if not active_dp_workers.get(pipeline_id):
@@ -1139,7 +1200,7 @@ class SchedulerImpl:
                     idle_gpus=idle_for_gen,
                     pipeline_registry=self._state.pipeline_registry,
                     active_allocations=self._state.active_allocations,
-                    pending_bucket_gen=list(self._state.pending_bucket(Priority.GENERATION)),
+                    rollout_open_pipelines=dict(self._state.rollout_open_pipelines),
                     progress_totals_fn=self._pipeline_progress_totals_locked,
                 )
 
@@ -1210,7 +1271,7 @@ class SchedulerImpl:
             if cached_namespace == coordinator_namespace:
                 return cached_handle
 
-        coordinator_name = f"{COORDINATOR_ACTOR_NAME_PREFIX}{pipeline_id}"
+        coordinator_name = get_coordinator_actor_name(pipeline_id)
         handle = get_actor_or_raise(
             coordinator_name,
             coordinator_namespace,
@@ -1227,9 +1288,9 @@ class SchedulerImpl:
         can be reused by _collect_shrink_trace_infos_locked without duplicating logic.
         """
         pipeline_id, cluster_name = parse_cluster_id(cluster_id)
-        if cluster_name != "actor_infer":
+        if cluster_name != GENERATION_CLUSTER_NAME:
             return set()
-        infer_cfg = self._state.pipeline_registry[pipeline_id]["cluster_configs"]["actor_infer"]
+        infer_cfg = self._state.pipeline_registry[pipeline_id]["cluster_configs"][GENERATION_CLUSTER_NAME]
         tp_size = int(infer_cfg.get("tp_size", 1))
         device_mapping = list(infer_cfg.get("device_mapping") or [])
         start = dp_rank * tp_size
@@ -1311,7 +1372,7 @@ class SchedulerImpl:
             if not dp_ranks:
                 return
             pipeline_id, cluster_name = parse_cluster_id(cluster_id)
-            if cluster_name != "actor_infer":
+            if cluster_name != GENERATION_CLUSTER_NAME:
                 return
             s = pipeline_to_remove.setdefault(pipeline_id, set())
             for r in dp_ranks:
@@ -1321,7 +1382,7 @@ class SchedulerImpl:
             if not dp_ranks:
                 return
             pipeline_id, cluster_name = parse_cluster_id(cluster_id)
-            if cluster_name != "actor_infer":
+            if cluster_name != GENERATION_CLUSTER_NAME:
                 return
             s = pipeline_to_add.setdefault(pipeline_id, set())
             for r in dp_ranks:
@@ -1376,7 +1437,7 @@ class SchedulerImpl:
             if removes
         ]
         if shrink_tasks:
-            await asyncio.gather(*shrink_tasks)
+            await self._gather_resize_rpcs(shrink_tasks, phase="shrink")
         # GPU Tracing: close slices right after shrinks complete, before expands start
         if shrink_trace_infos:
             self._tracer.end_traces_for_gpu_ids([info.gpu_id for info in shrink_trace_infos])
@@ -1388,7 +1449,7 @@ class SchedulerImpl:
             if adds
         ]
         if expand_tasks:
-            await asyncio.gather(*expand_tasks)
+            await self._gather_resize_rpcs(expand_tasks, phase="expand")
         # GPU Tracing: open slices right after expands complete, before state commit
         for info in expand_trace_infos:
             self._tracer.start_gpu_trace(
@@ -1401,6 +1462,29 @@ class SchedulerImpl:
                 required_gpus_per_node=self._required_gpus_per_node,
                 cycle_counter=self._cycle_counter,
             )
+
+    @staticmethod
+    async def _gather_resize_rpcs(tasks: List[Any], *, phase: str) -> None:
+        """Await a resize_infer RPC fan-out with a bounded timeout.
+
+        Without the bound, one wedged coordinator (e.g. a stuck SGLang drain
+        inside shrink_engines) stalls the central scheduling loop — and with
+        it every pipeline's request/release processing — forever. The
+        fail-fast policy only covers exceptions, not hangs; converting the
+        hang into an exception routes it through scheduling_cycle's existing
+        fail-fast shutdown path.
+        """
+        if _RESIZE_EXEC_TIMEOUT_S is None:
+            await asyncio.gather(*tasks)
+            return
+        try:
+            await asyncio.wait_for(asyncio.gather(*tasks), timeout=_RESIZE_EXEC_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            raise RuntimeError(
+                f"resize_infer {phase} RPC fan-out timed out after {_RESIZE_EXEC_TIMEOUT_S}s; "
+                f"a coordinator is likely wedged. Set RLIX_RESIZE_RPC_TIMEOUT_S to adjust "
+                f"(<=0 disables)."
+            ) from None
 
     async def _fail_fast_shutdown(self, *, reason: str) -> None:
         """Trigger a forced orchestrator shutdown on unrecoverable scheduler error."""
@@ -1708,7 +1792,7 @@ class SchedulerImpl:
                 req = existing
             else:
                 pipeline_id, cluster_name = parse_cluster_id(cluster_id)
-                if cluster_name != "actor_infer":
+                if cluster_name != GENERATION_CLUSTER_NAME:
                     raise RuntimeError(
                         f"await_release_gpus only supports actor_infer generation clusters, got {cluster_id!r}"
                     )

@@ -4,6 +4,20 @@ import os
 from typing import Dict, Optional
 
 
+def scheduler_env_passthrough() -> Dict[str, str]:
+    """Driver-side passthrough of scheduler-actor tuning knobs.
+
+    ``RLIX_RESIZE_RPC_TIMEOUT_S`` is read at import time inside the
+    scheduler actor process, and Ray actors do not inherit the driver
+    shell environment on multi-node clusters — the value must travel via
+    ``runtime_env``. ``rlix.init()`` merges this dict into the env_vars it
+    forwards to the orchestrator/scheduler actors (explicit caller-provided
+    values win). Returns only keys actually set in the driver environment.
+    """
+    keys = ("RLIX_RESIZE_RPC_TIMEOUT_S",)
+    return {k: os.environ[k] for k in keys if k in os.environ}
+
+
 def thread_limit_env_vars() -> Dict[str, str]:
     """Thread-count limits to stay under container pids.max.
 
@@ -52,3 +66,21 @@ def parse_env_timeout_s(env_key: str, default_s: Optional[float] = None) -> Opti
     except ValueError as exc:
         raise RuntimeError(f"{env_key} must be a number, got: {raw!r}") from exc
     return None if value <= 0 else value
+
+
+def parse_env_positive_float(env_key: str, default: float) -> float:
+    """Read a positive float from an env var; fail-fast on invalid values.
+
+    Returns *default* when the env var is unset. Raises RuntimeError if the
+    value cannot be parsed as a number, or if the parsed value is <= 0.
+    """
+    raw = os.environ.get(env_key)
+    if raw is None:
+        return float(default)
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"{env_key} must be a number, got: {raw!r}") from exc
+    if value <= 0.0:
+        raise RuntimeError(f"{env_key} must be > 0, got: {value!r}")
+    return value

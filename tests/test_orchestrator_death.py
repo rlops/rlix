@@ -124,3 +124,43 @@ def test_fatal_scheduler_error_logs_the_reason_before_shutting_down(monkeypatch,
     asyncio.run(scheduler_module.SchedulerImpl._fail_fast_shutdown(None, reason="shrink failed: ReadTimeout"))
     assert len(logged_before_shutdown) == 1
     assert "shrink failed: ReadTimeout" in logged_before_shutdown[0]
+
+
+def test_coordinator_timeout_is_not_reported_as_the_scheduler_timeout(monkeypatch):
+    import asyncio
+
+    import ray
+    from ray.exceptions import GetTimeoutError, RayTaskError
+
+    from rlix.scheduler import scheduler as scheduler_module
+
+    # Other test files can leave the module loaded with a stub ray.
+    monkeypatch.setattr(scheduler_module, "ray", ray)
+    # What Ray raises here when ray.get() times out inside the coordinator.
+    error = RayTaskError("resize_infer", "stuck in expand_engines", GetTimeoutError("timed out")).as_instanceof_cause()
+
+    async def _resize():
+        raise error
+
+    async def _run():
+        await scheduler_module.SchedulerImpl._gather_resize_rpcs([_resize()], phase="expand")
+
+    with pytest.raises(GetTimeoutError, match="stuck in expand_engines"):
+        asyncio.run(_run())
+
+
+def test_wedged_coordinator_hits_the_scheduler_timeout(monkeypatch):
+    import asyncio
+
+    import ray
+
+    from rlix.scheduler import scheduler as scheduler_module
+
+    monkeypatch.setattr(scheduler_module, "ray", ray)
+    monkeypatch.setattr(scheduler_module, "_RESIZE_EXEC_TIMEOUT_S", 0.05)
+
+    async def _run():
+        await scheduler_module.SchedulerImpl._gather_resize_rpcs([asyncio.sleep(30)], phase="expand")
+
+    with pytest.raises(RuntimeError, match="expand RPC fan-out timed out after 0.05s"):
+        asyncio.run(_run())

@@ -56,6 +56,9 @@ from rlix.utils.ray import get_actor_or_raise
 
 logger = logging.getLogger(__name__)
 
+# How often to log that a pipeline is still waiting for its rollout GPUs.
+_GPU_WAIT_WARN_INTERVAL_S: float = 300.0
+
 
 def _rollout_step_target(miles_args) -> int:
     """Per-rollout step-target estimate for the scheduler's gap-ratio planner.
@@ -858,25 +861,28 @@ class MilesPipeline:
         scheduler = self._get_scheduler_handle(silent_on_missing=True)
         if scheduler is None:
             return
-        try:
-            ray.get(
-                scheduler.request_gpus.remote(
-                    cluster_id=self._actor_infer_cluster_id,
-                    priority=Priority.GENERATION,
-                    global_step=int(rollout_id),
-                    step_target_estimate=int(step_target),
-                ),
-                timeout=60.0,
-            )
-            logger.info(
-                "[MilesPipeline] signal_rollout_demand rollout_id=%d step_target=%d pipeline_id=%s",
-                int(rollout_id), int(step_target), self._pipeline_id,
-            )
-        except Exception as exc:  # noqa: BLE001
+        request = scheduler.request_gpus.remote(
+            cluster_id=self._actor_infer_cluster_id,
+            priority=Priority.GENERATION,
+            global_step=int(rollout_id),
+            step_target_estimate=int(step_target),
+        )
+        # Wait as long as it takes: another pipeline may really be using the
+        # GPUs, and starting a rollout without an engine blocks RolloutManager,
+        # so the scheduler can no longer expand this pipeline. Scheduler errors
+        # are raised for the same reason.
+        waited_s = 0.0
+        while not ray.wait([request], timeout=_GPU_WAIT_WARN_INTERVAL_S)[0]:
+            waited_s += _GPU_WAIT_WARN_INTERVAL_S
             logger.warning(
-                "signal_rollout_demand(rollout_id=%d) failed: %r",
-                int(rollout_id), exc,
+                "still waiting for GPUs after %.0f min (pipeline_id=%s, rollout_id=%d)",
+                waited_s / 60, self._pipeline_id, int(rollout_id),
             )
+        ray.get(request)
+        logger.info(
+            "[MilesPipeline] signal_rollout_demand rollout_id=%d step_target=%d pipeline_id=%s",
+            int(rollout_id), int(step_target), self._pipeline_id,
+        )
 
     # ------------------------------------------------------------------
     # Helpers

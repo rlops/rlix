@@ -68,8 +68,8 @@ _RESIZE_LOCK_TIMEOUT_S: Optional[float] = parse_env_timeout_s("RLIX_RESIZE_LOCK_
 # which ray.get treats as "wait indefinitely").
 # Ordering invariant: this per-op budget MUST stay below the scheduler-side
 # RLIX_RESIZE_RPC_TIMEOUT_S backstop (default 300s in
-# rlix/scheduler/scheduler.py), so a slow resize surfaces as a bounded
-# per-pipeline error before the scheduler's fail-fast shutdown fires.
+# rlix/scheduler/scheduler.py), so a slow resize fails with an error that shows
+# the step it was stuck on. The scheduler then stops all pipelines (fail-fast).
 _RESIZE_OP_TIMEOUT_S: Optional[float] = parse_env_timeout_s("MILES_RESIZE_RPC_TIMEOUT_S", default_s=180.0)
 
 

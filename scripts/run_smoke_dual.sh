@@ -14,7 +14,7 @@
 #
 # Option β contract (MILES_INIT_DEFER_ADD_WORKER=1):
 #   - SGLang engines skip /add_worker at init (sglang_engine.py:_init_normal)
-#   - EngineInfo state lands "loading" not "active" (rollout.py:_init_engine_info_table)
+#   - EngineInfo state lands "loading" not "active" (rollout.py:get_engine_pool)
 #   - MilesPipeline._init_phase_b_infer drives finish_init_offload(all)
 #     → engines transition loading → offloaded, VRAM released
 #   - bootstrap_active_engines(frozenset()) — empty post-INIT

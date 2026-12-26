@@ -277,7 +277,7 @@ class MilesPipeline:
         Constructs the rollout manager via the legacy ``pg`` shape (engines
         come up ``active``). The all-shell M11.2 init pattern is deferred:
         receiver-side shell-creation code is not yet wired into
-        RolloutManager.expand_engines.
+        EnginePool.expand_engines.
         """
         miles_args = getattr(self._pipeline_config, "miles_args")
 
@@ -366,8 +366,8 @@ class MilesPipeline:
         self._declared_engine_count = engine_count
 
         # M11.2 Option β / Gate 4(c): when MILES_INIT_DEFER_ADD_WORKER=1,
-        # engines came up state="loading" (rollout.py:_init_engine_info_table
-        # branch) with router /add_worker skipped. Drive finish_init_offload
+        # engines came up state="loading" (set by RolloutManager.get_engine_pool)
+        # with router /add_worker skipped. Drive finish_init_offload
         # immediately so engines transition loading → offloaded and VRAM is
         # released via release_memory_occupation. Subsequent
         # _expand_workers cycles hit the F40 Runtime branch

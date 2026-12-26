@@ -16,13 +16,13 @@ SSH in and run the M11.2 dual-pipeline smoke test:
 1. Set up miles (note: branch is on rlops/miles, NOT radixark/miles):
    cd /root/miles
    git remote add rlops https://github.com/rlops/miles.git
-   git fetch rlops zhenyu/m11-mvp-test
-   git checkout -b zhenyu/m11-mvp-test rlops/zhenyu/m11-mvp-test
+   git fetch rlops main
+   git checkout -B main rlops/main
    pip install -e . --no-deps
 
 2. Set up rlix:
    cd /root && git clone https://github.com/rlops/rlix.git
-   cd rlix && git checkout zhenyu/miles-mvp-e2e
+   cd rlix
    pip install -e . --no-deps
 
 3. Install ROLL dependency (required by rlix):
@@ -87,13 +87,13 @@ ssh -p <PORT> root@<IP> -L 8080:localhost:8080
 
 ### Step 3: Set Up miles
 
-The image ships with miles from `radixark/miles`, but the rlix-mode code is on the `zhenyu/m11-mvp-test` branch of `rlops/miles`:
+The image ships with miles from `radixark/miles`, but the rlix-mode code is on the `main` branch of `rlops/miles`:
 
 ```bash
 cd /root/miles
 git remote add rlops https://github.com/rlops/miles.git
-git fetch rlops zhenyu/m11-mvp-test
-git checkout -b zhenyu/m11-mvp-test rlops/zhenyu/m11-mvp-test
+git fetch rlops main
+git checkout -B main rlops/main
 pip install -e . --no-deps
 ```
 
@@ -103,7 +103,6 @@ pip install -e . --no-deps
 cd /root
 git clone https://github.com/rlops/rlix.git
 cd rlix
-git checkout zhenyu/miles-mvp-e2e
 pip install -e . --no-deps
 ```
 
@@ -236,7 +235,7 @@ Full success criteria:
 |---|-------|------------|----------|
 | 1 | RTX 3060 (12GB) OOMs during miles standalone training | `backward_step` needs 2.03GB but only 1.93GB free. 12GB insufficient for shared inference+training | Use ≥32GB GPUs (RTX 5090 / A40) |
 | 2 | Vast.ai instance fails to start (error state) | Host disk too small for image, network timeout, or unstable host | Pick machines with reliability ≥99%, try multiple hosts |
-| 3 | Can't find `zhenyu/m11-mvp-test` branch in miles | Branch is on `rlops/miles` (team fork), not on `radixark/miles` (upstream, pre-installed in image) | `git remote add rlops https://github.com/rlops/miles.git` then fetch |
+| 3 | `examples/rlix/` is missing in miles | The rlix-mode code is on `rlops/miles` (team fork), not on `radixark/miles` (upstream, pre-installed in image) | `git remote add rlops https://github.com/rlops/miles.git` then fetch |
 | 4 | `ModuleNotFoundError: No module named 'roll'` | rlix depends on ROLL; `pip install -e . --no-deps` skipped all dependencies | Install separately: `pip install "roll @ git+https://github.com/rlops/ROLL.git@rlix" --no-deps` |
 | 5 | `AssertionError: update_weights_from_tensor requires an open begin_weight_update session` | Docker image SGLang (0.5.14.dev31) added session-based weight update API; miles branch not adapted | Patch 1: wrap with `begin_weight_update` / `end_weight_update` in `_route_update_weights_from_cpu_bucket` |
 | 6 | `TimeoutError: Timeout while flushing cache` (`GET /flush_cache` returns 400 repeatedly) | Newer SGLang briefly rejects flush requests after weight update state transitions | Patch 2: handle 400 retries in flush_cache + change timeout to `logger.warning` instead of `raise`; also set `flush_cache=False` in `UpdateWeightsFromTensorReqInput` |
@@ -250,8 +249,8 @@ Full success criteria:
 
 | Repo | Branch | Purpose |
 |------|--------|---------|
-| `rlops/rlix` | `zhenyu/miles-mvp-e2e` | rlix control plane + F1-F12 |
-| `rlops/miles` | `zhenyu/m11-mvp-test` | miles-side rlix-mode integration (examples/rlix/) |
+| `rlops/rlix` | `main` | rlix control plane + F1-F12 |
+| `rlops/miles` | `main` | miles-side rlix-mode integration (examples/rlix/) |
 | `rlops/ROLL` | `rlix` (default) | Scheduling framework dependency for rlix; `main` lacks `RollResourceManagerProxy` |
 
 ---
@@ -285,13 +284,13 @@ SSH 进去后，按以下步骤跑 M11.2 dual-pipeline smoke test：
 1. 设置 miles（注意：分支在 rlops/miles，不是 radixark/miles）：
    cd /root/miles
    git remote add rlops https://github.com/rlops/miles.git
-   git fetch rlops zhenyu/m11-mvp-test
-   git checkout -b zhenyu/m11-mvp-test rlops/zhenyu/m11-mvp-test
+   git fetch rlops main
+   git checkout -B main rlops/main
    pip install -e . --no-deps
 
 2. 设置 rlix：
    cd /root && git clone https://github.com/rlops/rlix.git
-   cd rlix && git checkout zhenyu/miles-mvp-e2e
+   cd rlix
    pip install -e . --no-deps
 
 3. 安装 ROLL 依赖（rlix 需要）：
@@ -356,13 +355,13 @@ ssh -p <PORT> root@<IP> -L 8080:localhost:8080
 
 ### Step 3: 设置 miles
 
-镜像里预装的 miles 来自 `radixark/miles`，但 rlix-mode 代码在 `rlops/miles` 的 `zhenyu/m11-mvp-test` 分支：
+镜像里预装的 miles 来自 `radixark/miles`，但 rlix-mode 代码在 `rlops/miles` 的 `main` 分支：
 
 ```bash
 cd /root/miles
 git remote add rlops https://github.com/rlops/miles.git
-git fetch rlops zhenyu/m11-mvp-test
-git checkout -b zhenyu/m11-mvp-test rlops/zhenyu/m11-mvp-test
+git fetch rlops main
+git checkout -B main rlops/main
 pip install -e . --no-deps
 ```
 
@@ -372,7 +371,6 @@ pip install -e . --no-deps
 cd /root
 git clone https://github.com/rlops/rlix.git
 cd rlix
-git checkout zhenyu/miles-mvp-e2e
 pip install -e . --no-deps
 ```
 
@@ -505,7 +503,7 @@ tail -1 /root/logs/run.log
 |---|------|------|----------|
 | 1 | RTX 3060 (12GB) 跑 miles 独立训练 OOM | `backward_step` 时 GPU 只剩 1.93GB，需要 2.03GB。12GB 不够推理+训练共享 | 换 ≥32GB GPU（RTX 5090 / A40） |
 | 2 | Vast.ai 实例启动失败（error 状态） | 主机磁盘不够拉镜像、网络超时、主机不稳定 | 选 reliability ≥99% 的机器，多试几台 |
-| 3 | miles 的 `zhenyu/m11-mvp-test` 分支找不到 | 分支在 `rlops/miles`（团队 fork），不在镜像预装的 `radixark/miles`（上游 repo） | `git remote add rlops https://github.com/rlops/miles.git` 后 fetch |
+| 3 | miles 里没有 `examples/rlix/` | rlix-mode 代码在 `rlops/miles`（团队 fork），不在镜像预装的 `radixark/miles`（上游 repo） | `git remote add rlops https://github.com/rlops/miles.git` 后 fetch |
 | 4 | `ModuleNotFoundError: No module named 'roll'` | rlix 依赖 ROLL 包，`pip install -e . --no-deps` 跳过了所有依赖 | 单独 `pip install "roll @ git+https://github.com/rlops/ROLL.git@rlix" --no-deps` |
 | 5 | `AssertionError: update_weights_from_tensor requires an open begin_weight_update session` | Docker 镜像里的 SGLang (0.5.14.dev31) 新增了 session-based weight update API，miles 分支代码未适配 | 补丁 1：在 `_route_update_weights_from_cpu_bucket` 中加 `begin_weight_update` / `end_weight_update` 包裹 |
 | 6 | `TimeoutError: Timeout while flushing cache`（`GET /flush_cache` 返回 400 十几次直到超时） | 新版 SGLang 在 weight update 状态转换后短暂拒绝 flush 请求 | 补丁 2：flush_cache 中处理 400 重试 + 超时改 `logger.warning` 而非 `raise`；同时将 `UpdateWeightsFromTensorReqInput` 的 `flush_cache=True` 改为 `False` |
@@ -519,8 +517,8 @@ tail -1 /root/logs/run.log
 
 | Repo | 分支 | 说明 |
 |------|------|------|
-| `rlops/rlix` | `zhenyu/miles-mvp-e2e` | rlix 控制平面 + F1-F12 |
-| `rlops/miles` | `zhenyu/m11-mvp-test` | miles 侧 rlix-mode 接入（examples/rlix/） |
+| `rlops/rlix` | `main` | rlix 控制平面 + F1-F12 |
+| `rlops/miles` | `main` | miles 侧 rlix-mode 接入（examples/rlix/） |
 | `rlops/ROLL` | `rlix`（默认分支） | rlix 的调度框架依赖；`main` 没有 `RollResourceManagerProxy` |
 
 ---

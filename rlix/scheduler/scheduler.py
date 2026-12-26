@@ -589,7 +589,12 @@ class SchedulerImpl:
         validate_pipeline_id(pipeline_id)
         async with self._lock:
             self._state.latest_progress_by_pipeline.pop(pipeline_id, None)
-            self._clear_rollout_intent_locked(pipeline_id)
+            # This can arrive after the next rollout already asked for GPUs. That
+            # request needs the intent, or the planner skips it and it waits forever.
+            if not self._has_pending_request_locked(
+                cluster_id=f"{pipeline_id}_{GENERATION_CLUSTER_NAME}", priority=Priority.GENERATION
+            ):
+                self._clear_rollout_intent_locked(pipeline_id)
             self._wakeup_event.set()
 
     def _clear_rollout_intent_locked(self, pipeline_id: str) -> None:

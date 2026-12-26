@@ -209,3 +209,48 @@ def test_gen_allocation_through_scheduling_cycle(monkeypatch: pytest.MonkeyPatch
     assert pending.event.is_set()
     # All GPUs now allocated
     assert scheduler._state.idle_gpus == set()
+
+
+@pytest.mark.parametrize("late_clear", [False, True], ids=["clear-before-request", "clear-after-request"])
+def test_gen_request_is_served_even_if_the_last_clear_is_late(
+    monkeypatch: pytest.MonkeyPatch, late_clear: bool
+) -> None:
+    """A clear_progress of the previous rollout must not drop the next rollout's request."""
+    scheduler_module, protocol_types, _ = _load_scheduler_modules(monkeypatch)
+    generation = protocol_types.Priority.GENERATION
+    pipeline_id = "ft_aaaaaaaaaaaa"
+    cluster_id = f"{pipeline_id}_actor_infer"
+
+    scheduler = scheduler_module.SchedulerImpl()
+    scheduler._topology_ready.set()
+    scheduler._num_gpus = 4
+    scheduler._required_gpus_per_node = 4
+    scheduler._state.idle_gpus = {0, 1, 2, 3}
+    scheduler._state.pipeline_registry[pipeline_id] = {
+        "namespace": "ns",
+        "cluster_configs": {
+            "actor_infer": {
+                "tp_size": 2,
+                "is_generation": True,
+                "device_mapping": [0, 1, 2, 3],
+                "max_dp_workers": 2,
+            },
+        },
+        "admitted": True,
+    }
+    scheduler._coordinator_handle_cache[pipeline_id] = ("ns", _FakeCoordinator())
+
+    async def _run() -> list:
+        if not late_clear:
+            await scheduler.clear_progress(pipeline_id=pipeline_id)
+        request = asyncio.create_task(
+            scheduler.request_gpus(cluster_id=cluster_id, priority=generation, step_target_estimate=8)
+        )
+        while not scheduler._has_pending_request_locked(cluster_id=cluster_id, priority=generation):
+            await asyncio.sleep(0)
+        if late_clear:
+            await scheduler.clear_progress(pipeline_id=pipeline_id)
+        await scheduler.scheduling_cycle()
+        return await asyncio.wait_for(request, timeout=1)
+
+    assert asyncio.run(_run())

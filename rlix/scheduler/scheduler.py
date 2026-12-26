@@ -1488,6 +1488,10 @@ class SchedulerImpl:
 
     async def _fail_fast_shutdown(self, *, reason: str) -> None:
         """Trigger a forced orchestrator shutdown on unrecoverable scheduler error."""
+        # Log it here: the shutdown kills this process before the error is raised,
+        # and what Ray reports instead ("'Worker' object has no attribute
+        # 'core_worker'" in the Orchestrator) does not name the cause.
+        logger.error("Scheduler is shutting the cluster down: %s", reason)
         try:
             orchestrator = ray.get_actor(ORCHESTRATOR_ACTOR_NAME, namespace=RLIX_NAMESPACE)
         except Exception as e:

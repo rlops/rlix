@@ -190,11 +190,31 @@ class _BlockingRpc:
         return self._result
 
 
+class _LoggedRpc:
+    """Remote-method stand-in that returns at once and records the call order."""
+
+    def __init__(self, name: str, log: list) -> None:
+        self._name, self._log = name, log
+
+    def remote(self, engine_indices):
+        self._log.append((self._name, list(engine_indices)))
+        self._result = list(engine_indices)
+        return self
+
+    def wait(self):
+        return self._result
+
+
 def _make_coordinator_with_blocking_rpcs(monkeypatch: pytest.MonkeyPatch):
     module, coordinator = _make_coordinator(monkeypatch)
     shrink, sync = _BlockingRpc([0]), _BlockingRpc(7)
     monkeypatch.setattr(module.ray, "get", lambda ref, timeout=None: ref.wait())
-    coordinator._model_update_resources["engine_pool"] = types.SimpleNamespace(shrink_engines=shrink)
+    coordinator.routing_calls = []
+    coordinator._model_update_resources["engine_pool"] = types.SimpleNamespace(
+        shrink_engines=shrink,
+        quiesce_for_sync=_LoggedRpc("quiesce_for_sync", coordinator.routing_calls),
+        register_router_if_active=_LoggedRpc("register_router_if_active", coordinator.routing_calls),
+    )
     coordinator._model_update_service = types.SimpleNamespace(sync_selected_workers=sync)
     monkeypatch.setattr(coordinator, "_ensure_model_update_service", lambda: coordinator._model_update_service)
     coordinator._active_engine_indices = {0, 1}
@@ -221,6 +241,8 @@ def test_sync_waits_for_shrink_and_skips_the_released_engine(monkeypatch: pytest
     sync_thread.join(timeout=5.0)
     assert not sync_thread.is_alive()
     assert sync.kwargs["target_engine_indices"] == frozenset({1})
+    # The released engine is neither taken out of routing nor put back.
+    assert coordinator.routing_calls == [("quiesce_for_sync", [1]), ("register_router_if_active", [1])]
 
 
 def test_shrink_waits_for_inflight_sync(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -231,6 +253,8 @@ def test_shrink_waits_for_inflight_sync(monkeypatch: pytest.MonkeyPatch) -> None
     assert sync.started.wait(timeout=5.0)
     shrink_thread = _start(coordinator._shrink_workers, {0})
     assert not shrink.started.wait(timeout=0.2), "engine memory released while weights were being written"
+    # Routing is closed before the transport and is still closed while it runs.
+    assert coordinator.routing_calls == [("quiesce_for_sync", [0, 1])]
     # Readers of the active set must not queue behind the weight transport.
     assert coordinator.get_active_engines() == frozenset({0, 1})
 
@@ -239,3 +263,5 @@ def test_shrink_waits_for_inflight_sync(monkeypatch: pytest.MonkeyPatch) -> None
     shrink_thread.join(timeout=5.0)
     assert not shrink_thread.is_alive()
     assert coordinator.get_active_engines() == frozenset({1})
+    # Routing came back before the shrink was let in, so the shrink saw a routed engine.
+    assert coordinator.routing_calls == [("quiesce_for_sync", [0, 1]), ("register_router_if_active", [0, 1])]

@@ -239,6 +239,14 @@ class _FakeEnginePool:
         self.calls.append(("shrink_engines", engine_indices))
         return engine_indices
 
+    def quiesce_for_sync(self, engine_indices):
+        self.calls.append(("quiesce_for_sync", engine_indices))
+        return engine_indices
+
+    def register_router_if_active(self, engine_indices):
+        self.calls.append(("register_router_if_active", engine_indices))
+        return engine_indices
+
     def shutdown_hard(self):
         self.calls.append(("shutdown_hard",))
         if self._shutdown_error is not None:
@@ -296,7 +304,12 @@ def test_init_gives_the_coordinator_the_engine_pool(monkeypatch: pytest.MonkeyPa
 
     pipeline._init_phase_b_infer()
     assert pipeline._declared_engine_count == 3
-    assert pool.calls == [("finish_init_offload", [0, 1, 2])]
+    assert pool.calls == [
+        ("finish_init_offload", [0, 1, 2]),
+        # Startup check that this miles has the weight-sync routing calls.
+        ("quiesce_for_sync", []),
+        ("register_router_if_active", []),
+    ]
 
     coordinator.resize_infer(dp_ranks_to_remove=[1], dp_ranks_to_add=[])
     assert pool.calls[-1] == ("shrink_engines", [1])

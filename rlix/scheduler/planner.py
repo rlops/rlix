@@ -212,9 +212,12 @@ def plan_generation_gap_ratio(
         else:
             percent_remaining = remaining / step_target if step_target > 0 else 0.0
 
-        if has_pending and in_bootstrap_window:
-            # Inflate demand only in the bootstrap window (request sent, no
-            # progress yet); once progress flows we must not double-count (#36).
+        if has_pending and (in_bootstrap_window or remaining <= 0.0):
+            # Inflate demand in the bootstrap window (request sent, no progress
+            # yet); once progress flows we must not double-count (#36).
+            # A pending request with zero remaining also needs it: that progress
+            # is a leftover of the previous rollout (its last report can be handled
+            # after clear_progress), and zero demand would starve the request.
             remaining += step_target
             percent_remaining = remaining / step_target if step_target > 0 else 0.0
 

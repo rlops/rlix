@@ -254,14 +254,14 @@ class _FakeEnginePool:
 
 
 def _make_overlap_pipeline(miles_pipeline):
-    """Pipeline with three engines on GPUs 1, 2 and 3."""
+    """Pipeline with three engines on GPUs 1, 2 and 3; it trains on GPU 3."""
     pipeline = miles_pipeline.MilesPipeline(
         pipeline_id="miles_test", pipeline_config=types.SimpleNamespace(miles_args=None)
     )
     # Set after construction to skip the topology validation.
     pipeline._pipeline_config = types.SimpleNamespace(
         miles_args=types.SimpleNamespace(rollout_num_gpus=3, rollout_num_gpus_per_engine=1, rollout_batch_size=1),
-        cluster_device_mappings={"actor_infer": [1, 2, 3]},
+        cluster_device_mappings={"actor_train": [3], "actor_infer": [1, 2, 3]},
     )
     return pipeline
 

@@ -265,3 +265,30 @@ def test_shrink_waits_for_inflight_sync(monkeypatch: pytest.MonkeyPatch) -> None
     assert coordinator.get_active_engines() == frozenset({1})
     # Routing came back before the shrink was let in, so the shrink saw a routed engine.
     assert coordinator.routing_calls == [("quiesce_for_sync", [0, 1]), ("register_router_if_active", [0, 1])]
+
+
+def test_sync_waits_for_expand_and_includes_the_new_engine(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Otherwise the new engine keeps serving the weights from before the sync."""
+    coordinator, _, sync = _make_coordinator_with_blocking_rpcs(monkeypatch)
+    sync.release.set()
+    pool = coordinator._model_update_resources["engine_pool"]
+    pool.get_engine_states = types.SimpleNamespace(
+        remote=lambda indices: types.SimpleNamespace(wait=lambda: {i: "offloaded" for i in indices})
+    )
+    pool.expand_engines = _LoggedRpc("expand_engines", [])
+    pool.activate_routing = activate = _BlockingRpc([2])
+    coordinator._cache_ready_step = 6
+
+    expand_thread = _start(coordinator._expand_workers, {2})
+    assert activate.started.wait(timeout=5.0)
+    assert sync.kwargs["version"] == 6
+    sync.started.clear()
+    sync_thread = _start(coordinator.sync_base_weights_to_active, 7)
+    assert not sync.started.wait(timeout=0.2), "sync started before the new engine was in the active set"
+
+    activate.release.set()
+    expand_thread.join(timeout=5.0)
+    sync_thread.join(timeout=5.0)
+    assert not sync_thread.is_alive()
+    assert sync.kwargs["version"] == 7
+    assert sync.kwargs["target_engine_indices"] == frozenset({0, 1, 2})

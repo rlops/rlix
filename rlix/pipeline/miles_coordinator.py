@@ -325,7 +325,7 @@ class MilesCoordinator(Coordinator):
         # resize_infer + _expand_workers / _shrink_workers atomic
         # mutation of _active_engine_indices and _cache_ready_step.
         self._resize_sync_lock = threading.Lock()
-        # Serializes shrink against the active-set weight sync. Both run their
+        # Serializes shrink, expand and the active-set weight sync. All run their
         # RPCs outside _resize_sync_lock (R10-F1), and shrink releases engine
         # memory before it updates _active_engine_indices, so without this a
         # sync can still target the engine and write into freed GPU memory.
@@ -868,6 +868,12 @@ class MilesCoordinator(Coordinator):
 
     def _expand_workers(self, engine_indices: Set[int]) -> None:
         deadline = _resize_op_deadline()
+        # A sync only covers the active set, and an engine joins it at the very end
+        # of an expand. Without this lock a sync in between would miss the engine.
+        with self._locked("_engine_memory_lock", "_expand_workers", deadline=deadline):
+            self._expand_workers_locked(engine_indices, deadline)
+
+    def _expand_workers_locked(self, engine_indices: Set[int], deadline: Optional[float]) -> None:
         # Phase 1 — Snapshot under lock (R10-F1).
         with self._resize_locked("_expand_workers(snapshot)", deadline=deadline):
             engine_pool = self._model_update_resources.get("engine_pool")

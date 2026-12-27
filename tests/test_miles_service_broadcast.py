@@ -164,6 +164,14 @@ class _Harness:
         return [ev for ev in self.log if ev[0] == name]
 
 
+class TestResumeAfterSync(unittest.TestCase):
+    def test_an_engine_that_cannot_be_resumed_fails_the_sync(self):
+        h = _Harness(engine_indices={0, 1})
+        h.manager._engines[1].continue_generation = _RM(lambda **k: _Ref(exc=RuntimeError("resume failed")))
+        with self.assertRaisesRegex(RuntimeError, "resume failed"):
+            h.run(target={0, 1})
+
+
 class TestE2RankCursor(unittest.TestCase):
     def test_broadcast_set_no_longer_raises_and_cursor_per_engine_2(self):
         h = _Harness(engine_indices={0, 1, 2}, per_engine=2)

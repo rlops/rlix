@@ -128,7 +128,8 @@ class PendingPlannedReleaseRequest:
     """A planned GPU release awaiting execution by the scheduler loop.
 
     The caller awaits ``event``; the scheduler sets ``error`` before signaling
-    on failure.
+    on failure. ``planned`` is set once a scheduling cycle includes the release,
+    so that a request arriving during a cycle is not answered by that cycle.
     """
 
     cluster_id: str
@@ -136,6 +137,7 @@ class PendingPlannedReleaseRequest:
     event: asyncio.Event
     global_step: Optional[int] = None
     error: Optional[str] = None
+    planned: bool = False
 
 
 def is_generation_cluster(cluster_id: str) -> bool:

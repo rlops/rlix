@@ -128,6 +128,7 @@ def test_planned_generation_release_preserves_rollout_intent(monkeypatch: pytest
         cluster_id=cluster_id,
         dp_ranks_to_remove=[0],
         event=asyncio.Event(),
+        planned=True,
     )
     scheduler._state.pending_planned_release_requests[cluster_id] = req
 

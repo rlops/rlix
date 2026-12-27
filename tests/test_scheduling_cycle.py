@@ -254,3 +254,69 @@ def test_gen_request_is_served_even_if_the_last_clear_is_late(
         return await asyncio.wait_for(request, timeout=1)
 
     assert asyncio.run(_run())
+
+
+def test_release_requested_during_a_cycle_waits_for_its_own_shrink(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A cycle must not answer a release that arrived after it was planned.
+
+    The pipeline would take its GPUs as released and kill engines the scheduler still counts on.
+    """
+    scheduler_module, protocol_types, scheduler_types = _load_scheduler_modules(monkeypatch)
+    Priority = protocol_types.Priority
+    training, done = "ft_000000000000", "ft_111111111111"
+    infer_cluster_id = f"{done}_actor_infer"
+
+    scheduler = scheduler_module.SchedulerImpl()
+    scheduler._topology_ready.set()
+    scheduler._num_gpus = scheduler._required_gpus_per_node = 2
+    for pipeline_id in (training, done):
+        scheduler._state.pipeline_registry[pipeline_id] = {
+            "namespace": "test_ns",
+            "cluster_configs": {
+                "actor_train": {"tp_size": 1, "is_generation": False, "device_mapping": [0]},
+                "actor_infer": {"tp_size": 1, "is_generation": True, "device_mapping": [0, 1], "max_dp_workers": 2},
+            },
+            "admitted": True,
+        }
+    scheduler._state.active_allocations[infer_cluster_id] = scheduler_types.ClusterAllocation(
+        cluster_id=infer_cluster_id,
+        gpu_ids=[0, 1],
+        priority=Priority.GENERATION,
+        active_dp_ranks={0, 1},
+        dp_rank_to_gpus={0: [0], 1: [1]},
+    )
+    # The other pipeline wants to train on GPU 0, so the first cycle shrinks engine 0.
+    train_request = scheduler_types.PendingRequest(
+        request=scheduler_types.Request(
+            cluster_id=f"{training}_actor_train", priority=Priority.ACTOR_TRAINING, timestamp=0.0
+        ),
+        event=asyncio.Event(),
+    )
+    scheduler._state.pending_bucket(Priority.ACTOR_TRAINING).append(train_request)
+    shrunk: list[int] = []
+
+    async def _run() -> None:
+        release = None
+
+        async def _resize(*, dp_ranks_to_remove, dp_ranks_to_add):
+            nonlocal release
+            shrunk.extend(dp_ranks_to_remove)
+            if release is None:
+                release = asyncio.create_task(scheduler.await_release_gpus(cluster_id=infer_cluster_id))
+                await asyncio.sleep(0.01)
+
+        coordinator = types.SimpleNamespace(resize_infer=types.SimpleNamespace(remote=_resize))
+        scheduler._coordinator_handle_cache[done] = ("test_ns", coordinator)
+
+        await scheduler.scheduling_cycle()
+        await asyncio.sleep(0.01)
+        assert shrunk == [0]
+        assert not release.done()
+
+        await scheduler.scheduling_cycle()
+        await asyncio.wait_for(release, timeout=1.0)
+
+    asyncio.run(_run())
+    assert shrunk == [0, 1]
+    assert scheduler._state.active_allocations[infer_cluster_id].active_dp_ranks == set()
+    assert scheduler._state.idle_gpus == {1}

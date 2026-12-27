@@ -51,7 +51,7 @@ from rlix.protocol.types import (
     SCHEDULER_ACTOR_NAME,
     get_pipeline_namespace,
 )
-from rlix.utils.env import parse_env_positive_float
+from rlix.utils.env import parse_env_positive_float, parse_env_timeout_s
 from rlix.utils.ray import get_actor_or_raise
 
 logger = logging.getLogger(__name__)
@@ -769,6 +769,25 @@ class MilesPipeline:
             )
             if released:
                 self._actor_train_allocated = False
+
+    def finish(self) -> None:
+        """Give all GPUs back after the last step, while other pipelines keep training.
+
+        The scheduler offloads the engines itself, as for any other shrink, so it
+        cannot resize them at the same time. Only then are they killed. With
+        ``shutdown_hard`` alone the scheduler could still send a shrink to engines
+        that are already gone, which stops every pipeline.
+        """
+        if self._actor_infer_allocated:
+            scheduler = self._get_scheduler_handle()
+            ray.get(
+                scheduler.await_release_gpus.remote(
+                    cluster_id=self._actor_infer_cluster_id,
+                    timeout_s=parse_env_timeout_s("RLIX_NOTIFY_READY_TIMEOUT_S", 300.0),
+                )
+            )
+        self.shutdown_hard()
+        logger.info("[MilesPipeline] finish: all GPUs released pipeline_id=%s", self._pipeline_id)
 
     # ------------------------------------------------------------------
     # M4 minimal hard cleanup

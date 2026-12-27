@@ -1029,6 +1029,9 @@ class SchedulerImpl:
                         raise RuntimeError(
                             f"await_release_gpus is only supported for GENERATION clusters, got {cluster_id!r}"
                         )
+                    # The request may have waited for a previous cycle that resized this cluster.
+                    req.dp_ranks_to_remove = sorted(alloc.active_dp_ranks)
+                    req.planned = True
                     if not req.dp_ranks_to_remove:
                         req.event.set()
                         self._state.pending_planned_release_requests.pop(cluster_id, None)
@@ -1721,9 +1724,12 @@ class SchedulerImpl:
                     cluster_id=cluster_id, priority=Priority.GENERATION, result=sorted(alloc.gpu_ids)
                 )
 
-        # Planned release requests: signal unconditionally — by this point the shrink RPCs
-        # have already executed in _execute_resize_calls, so the release is committed.
+        # Planned release requests: the shrink RPCs have already executed in _execute_resize_calls,
+        # so the release is committed. A request that arrived while they ran is not in this plan;
+        # it stays pending for the next cycle.
         for cluster_id, req in list(self._state.pending_planned_release_requests.items()):
+            if not req.planned:
+                continue
             req.event.set()
             self._state.pending_planned_release_requests.pop(cluster_id, None)
 

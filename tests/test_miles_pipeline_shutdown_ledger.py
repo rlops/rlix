@@ -346,6 +346,31 @@ def test_shutdown_kills_the_engines_before_the_rollout_manager(
     assert pipeline._engine_pool is None and pipeline._rollout_manager is None
 
 
+def test_finish_lets_the_scheduler_take_the_engines_before_killing_them(monkeypatch: pytest.MonkeyPatch) -> None:
+    miles_pipeline = _load_miles_pipeline_module(monkeypatch)
+    pipeline = _make_overlap_pipeline(miles_pipeline)
+    pool = _FakeEnginePool()
+
+    class _Scheduler:
+        def await_release_gpus(self, *, cluster_id, timeout_s):
+            assert timeout_s == 300.0
+            pool.calls.append(("await_release", cluster_id))
+
+        def notify_release_gpus(self, *, cluster_id, global_step):
+            pool.calls.append(("notify_release", cluster_id))
+
+    pipeline._scheduler = _Actor(_Scheduler())
+    pipeline._engine_pool = _Actor(pool)
+    pipeline._actor_infer_allocated = True
+
+    pipeline.finish()
+    # The driver shuts every pipeline down at the end, finished or not.
+    pipeline.shutdown_hard()
+
+    infer = pipeline._actor_infer_cluster_id
+    assert pool.calls == [("await_release", infer), ("shutdown_hard",), ("notify_release", infer)]
+
+
 # ---------------------------------------------------------------------------
 # AST: init-phase release failures must fail fast (raise), not fall through
 # ---------------------------------------------------------------------------

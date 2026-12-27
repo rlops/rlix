@@ -1801,8 +1801,9 @@ class SchedulerImpl:
                 raise RuntimeError(f"cluster_id {cluster_id!r} not found in active_allocations")
             if alloc.priority != Priority.GENERATION:
                 raise RuntimeError(f"await_release_gpus only supports GENERATION clusters, got {cluster_id!r}")
-            if not alloc.active_dp_ranks:
-                return
+            # Do not return early when no dp rank is active: a running cycle may be
+            # expanding this cluster and only records it at commit. The next cycle
+            # answers the request either way.
 
             # Idempotency: if already pending, wait on the existing request.
             existing = self._state.pending_planned_release_requests.get(cluster_id)

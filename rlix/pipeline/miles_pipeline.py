@@ -780,6 +780,9 @@ class MilesPipeline:
         """
         if self._actor_infer_allocated:
             scheduler = self._get_scheduler_handle()
+            # A progress report handled after the last clear_progress would look like
+            # demand, and the scheduler would expand the engines again.
+            ray.get(scheduler.clear_progress.remote(pipeline_id=self._pipeline_id))
             ray.get(
                 scheduler.await_release_gpus.remote(
                     cluster_id=self._actor_infer_cluster_id,

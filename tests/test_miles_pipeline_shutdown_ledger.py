@@ -352,6 +352,9 @@ def test_finish_lets_the_scheduler_take_the_engines_before_killing_them(monkeypa
     pool = _FakeEnginePool()
 
     class _Scheduler:
+        def clear_progress(self, *, pipeline_id):
+            pool.calls.append(("clear_progress", pipeline_id))
+
         def await_release_gpus(self, *, cluster_id, timeout_s):
             assert timeout_s == 300.0
             pool.calls.append(("await_release", cluster_id))
@@ -368,7 +371,12 @@ def test_finish_lets_the_scheduler_take_the_engines_before_killing_them(monkeypa
     pipeline.shutdown_hard()
 
     infer = pipeline._actor_infer_cluster_id
-    assert pool.calls == [("await_release", infer), ("shutdown_hard",), ("notify_release", infer)]
+    assert pool.calls == [
+        ("clear_progress", pipeline._pipeline_id),
+        ("await_release", infer),
+        ("shutdown_hard",),
+        ("notify_release", infer),
+    ]
 
 
 # ---------------------------------------------------------------------------

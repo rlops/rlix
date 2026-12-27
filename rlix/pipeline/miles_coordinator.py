@@ -46,11 +46,13 @@ from rlix.utils.ray import get_actor_or_raise
 logger = logging.getLogger(__name__)
 
 # --- rlix#42 user-selected weight-update transport mode -----------------
-# One rlix-side control (plan D4): `cpu_serialize` (default — today's
-# behavior, no classification), `broadcast` (strict: ALL engines
+# One rlix-side control (plan D4): `auto` (default — engines that share a
+# GPU with the train pool use cpu_serialize, the rest use NCCL broadcast;
+# the only mode that mixes transports), `cpu_serialize` (every engine goes
+# through CPU memory, no classification), `broadcast` (strict: ALL engines
 # broadcast; fail-fast if any target engine shares a GPU with the train
 # pool — NCCL cannot form a group containing the same physical GPU
-# twice), `auto` (topology split; the only mode that mixes transports).
+# twice).
 _TRANSPORT_MODE_ENV = "RLIX_MILES_UPDATE_TRANSPORT"
 _VALID_TRANSPORT_MODES = ("cpu_serialize", "broadcast", "auto")
 # Smoke-validity guard (plan C9): when set to "1", registration asserts
@@ -119,7 +121,7 @@ def _resolve_transport_mode() -> str:
     (plan C5: no silent default on a typo)."""
     raw = os.environ.get(_TRANSPORT_MODE_ENV, "").strip().lower()
     if not raw:
-        return "cpu_serialize"
+        return "auto"
     if raw not in _VALID_TRANSPORT_MODES:
         raise RuntimeError(
             f"{_TRANSPORT_MODE_ENV}={raw!r} is not a valid transport mode; "
@@ -144,10 +146,10 @@ def _classify_broadcast_engines(
     starting at ``sorted(infer_gpu_ids)[e * per_engine]``.
 
     - ``cpu_serialize``: empty set (no classification, no topology
-      required — backward-compatible default).
-    - ``auto``: engines whose GPU set is disjoint from the train pool →
-      broadcast; overlapping engines → cpu_serialize (the only mixing
-      mode).
+      required).
+    - ``auto`` (default): engines whose GPU set is disjoint from the train
+      pool → broadcast; overlapping engines → cpu_serialize (the only
+      mixing mode).
     - ``broadcast``: ALL engines must be broadcast-eligible; any
       colocate target = RuntimeError (plan C5: honored exactly or the
       run refuses to proceed, never a quiet downgrade).
@@ -552,10 +554,10 @@ class MilesCoordinator(Coordinator):
         (``cluster_device_mappings`` actor_train / actor_infer);
         ``rollout_num_gpus_per_engine`` is the uniform per-engine GPU
         count (v7 uniformity guard runs in MilesPipeline before this
-        call). They feed transport classification. Optional for
-        backward compatibility: with the default ``cpu_serialize``
-        transport mode no classification runs; any other mode
-        fail-fasts at sync time if topology was not registered.
+        call). They feed transport classification. Only the
+        ``cpu_serialize`` transport mode works without them; any other
+        mode, including the default ``auto``, fails here if they are
+        missing.
         """
         if cache_owner_actor is None or engine_pool is None:
             raise ValueError(
@@ -586,9 +588,10 @@ class MilesCoordinator(Coordinator):
             infer_gpu_ids=list(infer_gpu_ids) if infer_gpu_ids is not None else None,
             per_engine=per_engine,
         )
-        if mode == "broadcast":
-            # Check every engine now. Otherwise one that shares a training GPU
-            # only fails at its first sync, which can be in the middle of a run.
+        if mode != "cpu_serialize":
+            # Check every engine now. Otherwise a missing GPU mapping, or in
+            # broadcast mode an engine that shares a training GPU, only fails
+            # at the first sync, which can be in the middle of a run.
             _classify_broadcast_engines(
                 target_engine_indices=set(range(len(infer_gpu_ids or []) // per_engine)),
                 mode=mode,
@@ -630,8 +633,8 @@ class MilesCoordinator(Coordinator):
 
         Reads the mode + topology captured at registration; delegates to
         the module-level :func:`_classify_broadcast_engines` (unit-tested
-        directly). Default ``cpu_serialize`` mode returns an empty set
-        without touching topology (backward compatible)."""
+        directly). ``cpu_serialize`` mode returns an empty set without
+        touching topology."""
         resources = self._model_update_resources
         return _classify_broadcast_engines(
             target_engine_indices=target_engine_indices,

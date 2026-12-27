@@ -1,6 +1,6 @@
 """Unit tests for the rlix#42 transport-mode wiring (plan v7, M3).
 
-- E3: mode resolution (default/unset → cpu_serialize; invalid env →
+- E3: mode resolution (default/unset → auto; invalid env →
   fail-fast) and classification per mode: `cpu_serialize` never
   classifies; `auto` splits overlap→cpu_serialize / disjoint→broadcast
   (the only mixing mode); strict `broadcast` raises on any colocate
@@ -28,12 +28,12 @@ from rlix.pipeline.miles_pipeline import _assert_uniform_engine_gpu_counts
 
 
 class TestE3ModeResolution(unittest.TestCase):
-    def test_unset_env_defaults_to_cpu_serialize(self):
+    def test_unset_env_defaults_to_auto(self):
         with mock.patch.dict("os.environ", {}, clear=False):
             import os
 
             os.environ.pop(_TRANSPORT_MODE_ENV, None)
-            self.assertEqual(_resolve_transport_mode(), "cpu_serialize")
+            self.assertEqual(_resolve_transport_mode(), "auto")
 
     def test_valid_modes_parse(self):
         for mode in ("cpu_serialize", "broadcast", "auto"):
@@ -182,6 +182,18 @@ class TestC9MixedStartupAssertion(unittest.TestCase):
                     cache_owner_actor=object(),
                     engine_pool=mock.MagicMock(),
                     train_gpu_ids=[0],
+                    infer_gpu_ids=[0, 1, 2],
+                )
+
+    def test_auto_without_train_gpus_fails_at_registration(self):
+        coordinator = MilesCoordinator.__new__(MilesCoordinator)
+        coordinator._pipeline_id = "p"
+        with mock.patch.dict("os.environ", {"RLIX_MILES_UPDATE_TRANSPORT": "auto"}):
+            with self.assertRaisesRegex(RuntimeError, "requires topology"):
+                coordinator.register_model_update_resources(
+                    cache_owner_actor=object(),
+                    engine_pool=mock.MagicMock(),
+                    train_gpu_ids=None,
                     infer_gpu_ids=[0, 1, 2],
                 )
 

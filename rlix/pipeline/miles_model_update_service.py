@@ -497,15 +497,15 @@ class MilesModelUpdateService:
             )
         finalize_refs = [h.finalize_weight_update.remote() for h in handles.values()]
         inflight_refs.extend(finalize_refs)
-        try:
-            await _ray_get(finalize_refs)
-        finally:
-            # (4.post) resume the engines so subsequent generate calls work.
-            # A failure has to stop the sync: a paused engine still accepts
-            # requests but never answers them.
-            cont_refs = [h.continue_generation.remote() for h in handles.values()]
-            inflight_refs.extend(cont_refs)
-            await _ray_get(cont_refs)
+        await _ray_get(finalize_refs)
+        # (4.post) resume the engines so subsequent generate calls work. Only
+        # after a successful finalize: a failed sync stops the run, and waiting
+        # here for a stuck engine would outlive the session timeout.
+        # A failure has to stop the sync: a paused engine still accepts
+        # requests but never answers them.
+        cont_refs = [h.continue_generation.remote() for h in handles.values()]
+        inflight_refs.extend(cont_refs)
+        await _ray_get(cont_refs)
 
         # (5) Single version publish (F21). Pipeline / coordinator MUST
         #     NOT call this directly — only the service does.

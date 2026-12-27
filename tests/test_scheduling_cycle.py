@@ -320,3 +320,66 @@ def test_release_requested_during_a_cycle_waits_for_its_own_shrink(monkeypatch: 
     assert shrunk == [0, 1]
     assert scheduler._state.active_allocations[infer_cluster_id].active_dp_ranks == set()
     assert scheduler._state.idle_gpus == {1}
+
+
+def test_release_requested_during_an_expand_waits_for_the_engine(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No active engine on record does not mean released: a running cycle may be waking one up.
+
+    A late progress report of a finished pipeline looks like demand and causes such an expand.
+    """
+    scheduler_module, protocol_types, scheduler_types = _load_scheduler_modules(monkeypatch)
+    done = "ft_111111111111"
+    infer_cluster_id = f"{done}_actor_infer"
+
+    scheduler = scheduler_module.SchedulerImpl()
+    scheduler._topology_ready.set()
+    scheduler._num_gpus = scheduler._required_gpus_per_node = 1
+    scheduler._state.idle_gpus = {0}
+    scheduler._state.pipeline_registry[done] = {
+        "namespace": "test_ns",
+        "cluster_configs": {
+            "actor_infer": {"tp_size": 1, "is_generation": True, "device_mapping": [0], "max_dp_workers": 1},
+        },
+        "admitted": True,
+    }
+    scheduler._state.active_allocations[infer_cluster_id] = scheduler_types.ClusterAllocation(
+        cluster_id=infer_cluster_id, gpu_ids=[], priority=protocol_types.Priority.GENERATION
+    )
+    resizes: list[tuple[list[int], list[int]]] = []
+
+    async def _run() -> None:
+        release = None
+
+        async def _resize(*, dp_ranks_to_remove, dp_ranks_to_add):
+            nonlocal release
+            resizes.append((list(dp_ranks_to_remove), list(dp_ranks_to_add)))
+            if release is None:
+                await scheduler.clear_progress(pipeline_id=done)
+                release = asyncio.create_task(scheduler.await_release_gpus(cluster_id=infer_cluster_id))
+                await asyncio.sleep(0.01)
+
+        coordinator = types.SimpleNamespace(resize_infer=types.SimpleNamespace(remote=_resize))
+        scheduler._coordinator_handle_cache[done] = ("test_ns", coordinator)
+        await scheduler.report_progress(
+            protocol_types.ProgressReport(
+                pipeline_id=done, step_target_trajectories=8, fifo_timestamp=0.0, metrics={"completed": 4}
+            )
+        )
+
+        await scheduler.scheduling_cycle()
+        await asyncio.sleep(0.01)
+        assert resizes == [([], [0])]
+        assert not release.done()
+
+        await scheduler.scheduling_cycle()
+        await asyncio.wait_for(release, timeout=1.0)
+
+        # Nothing is active now, and nothing is running: the next cycle just answers.
+        release = asyncio.create_task(scheduler.await_release_gpus(cluster_id=infer_cluster_id))
+        await asyncio.sleep(0.01)
+        await scheduler.scheduling_cycle()
+        await asyncio.wait_for(release, timeout=1.0)
+
+    asyncio.run(_run())
+    assert resizes == [([], [0]), ([0], [])]
+    assert scheduler._state.idle_gpus == {0}

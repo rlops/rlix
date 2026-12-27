@@ -716,15 +716,17 @@ class MilesCoordinator(Coordinator):
             # real load. So close router admission and abort + drain the
             # in-flight work BEFORE the sync (``quiesce_for_sync`` reuses
             # the shrink path's ``_abort_and_drain``; the rollout code
-            # retries aborted requests). Re-open admission in a finally:
-            # serving briefly-stale weights is recoverable,
-            # unrouted-forever engines are not.
+            # retries aborted requests). Re-open admission in a finally,
+            # except after a failed weight write: those engines may hold a
+            # mix of old and new weights, and the error stops the run anyway.
             sync_error: Exception | None = None
+            weights_touched = False
             try:
                 # Quiesce INSIDE the guarded region so any failure —
                 # including a partial unregister or a drain timeout —
                 # still reaches the re-register finally.
                 ray.get(engine_pool.quiesce_for_sync.remote(sorted(target)))
+                weights_touched = True
                 return int(
                     ray.get(
                         service.sync_selected_workers.remote(
@@ -754,6 +756,8 @@ class MilesCoordinator(Coordinator):
                         still_intended = sorted(
                             set(self._active_engine_indices) & set(target)
                         )
+                    if sync_error is not None and weights_touched:
+                        still_intended = []
                     reregistered = (
                         ray.get(
                             engine_pool.register_router_if_active.remote(
@@ -767,8 +771,8 @@ class MilesCoordinator(Coordinator):
                     if skipped:
                         logger.warning(
                             "sync-under-load bracket: NOT re-registering %s "
-                            "(not active in the engine pool or no longer "
-                            "intended active)",
+                            "(not active in the engine pool, no longer "
+                            "intended active, or the weight sync failed)",
                             skipped,
                         )
                 except Exception as exc:  # noqa: BLE001

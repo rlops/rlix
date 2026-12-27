@@ -2,7 +2,7 @@
 ``MilesCoordinator.sync_base_weights_to_active`` (rlix#42).
 
 Routing to the target engines is closed and their requests drained before
-the sync, and routing is restored afterwards whatever the sync did.
+the sync, and routing is restored afterwards unless the sync failed.
 
 The coordinator is built via ``object.__new__`` (bypassing the Ray-heavy
 ctor) with only the fields the method touches. Remote handles are local
@@ -130,7 +130,8 @@ def test_routing_is_restored_when_the_drain_fails():
     assert log == [("quiesce", (0, 1)), ("register", (0, 1))]
 
 
-def test_routing_is_restored_when_the_sync_fails():
+def test_routing_stays_closed_when_the_sync_fails():
+    """The engines may hold a mix of old and new weights."""
     log: list = []
 
     def _sync_fail(coord, **kwargs):
@@ -138,7 +139,7 @@ def test_routing_is_restored_when_the_sync_fails():
 
     with pytest.raises(TimeoutError, match="flush timeout"):
         _run_sync(_FakePool(log), _sync_fail)
-    assert log[-1] == ("register", (0, 1))
+    assert log == [("quiesce", (0, 1))]
 
 
 def test_register_failure_after_a_successful_sync_is_an_error():
@@ -148,14 +149,10 @@ def test_register_failure_after_a_successful_sync_is_an_error():
         _run_sync(pool, lambda coord, **kwargs: 5)
 
 
-def test_sync_failure_is_reported_over_a_register_failure():
-    pool = _FakePool([], register_error=RuntimeError("router down"))
-
-    def _sync_fail(coord, **kwargs):
-        raise TimeoutError("flush timeout")
-
-    with pytest.raises(TimeoutError, match="flush timeout"):
-        _run_sync(pool, _sync_fail)
+def test_drain_failure_is_reported_over_a_register_failure():
+    pool = _FakePool([], quiesce_error=TimeoutError("drain timeout"), register_error=RuntimeError("router down"))
+    with pytest.raises(TimeoutError, match="drain timeout"):
+        _run_sync(pool, lambda coord, **kwargs: pytest.fail("sync must not run"))
 
 
 def test_no_active_engines_touches_nothing():

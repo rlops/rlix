@@ -171,6 +171,25 @@ class TestResumeAfterSync(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "resume failed"):
             h.run(target={0, 1})
 
+    def test_a_stuck_engine_does_not_outlive_the_session_timeout(self):
+        # An engine actor runs one call at a time, so a stuck finalize blocks the resume too.
+        h = _Harness(engine_indices={0, 1})
+        h.manager._engines[1].finalize_weight_update = _RM(lambda **k: _PendingRef())
+        h.manager._engines[1].continue_generation = _RM(lambda **k: _PendingRef())
+
+        async def _run():
+            sync = h.svc.sync_selected_workers(sync_id="s", target_engine_indices={0, 1}, version=7)
+            done, _ = await asyncio.wait([asyncio.ensure_future(sync)], timeout=5.0)
+            self.assertTrue(done, "the sync is still waiting after its timeout")
+            with self.assertRaises(asyncio.TimeoutError):
+                done.pop().result()
+
+        h.svc._timeout_s = 0.1
+        with mock.patch.object(svc_mod, "ray", types.SimpleNamespace(cancel=lambda ref, force=False: None)), mock.patch.object(
+            svc_mod, "_get_shared_storage_actor", lambda: h.storage
+        ):
+            asyncio.run(_run())
+
 
 class TestE2RankCursor(unittest.TestCase):
     def test_broadcast_set_no_longer_raises_and_cursor_per_engine_2(self):
